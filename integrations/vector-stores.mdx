@@ -1,0 +1,281 @@
+---
+title: "Vector Store Integrations for Production RAG Pipelines"
+description: "Add MongoDB, LanceDB, Qdrant, Neo4j, SQLite, SurrealDB, Milvus, and more as plug-in vector store backends to any Rig RAG pipeline."
+---
+
+Rig decouples the embedding and retrieval steps of a RAG pipeline through the `VectorStoreIndex` trait. Any backend that implements this trait can be dropped into the same agent or pipeline code without touching application logic. Rig ships with an in-memory store in `rig-core` and a growing set of companion crates for production backends.
+
+## Built-in: InMemoryVectorStore
+
+`InMemoryVectorStore` lives directly in `rig-core`. It requires no extra dependencies and is ideal for prototyping, unit tests, and small document sets.
+
+```rust
+use rig::{
+    client::{EmbeddingsClient, ProviderClient},
+    embeddings::EmbeddingsBuilder,
+    providers::openai,
+    vector_store::{in_memory_store::InMemoryVectorStore, VectorStoreIndex},
+};
+use serde::{Deserialize, Serialize};
+
+#[derive(Embed, Clone, Deserialize, Serialize, Debug)]
+struct Document {
+    id: String,
+    #[embed]
+    content: String,
+}
+
+#[tokio::main]
+async fn main() -> anyhow::Result<()> {
+    let openai = openai::Client::from_env();
+    let model = openai.embedding_model(openai::TEXT_EMBEDDING_3_SMALL);
+
+    let docs = vec![
+        Document { id: "1".into(), content: "Rig makes building LLM apps easy.".into() },
+        Document { id: "2".into(), content: "Rust is fast and memory safe.".into() },
+    ];
+
+    let store = InMemoryVectorStore::from_documents_with_id_f(
+        EmbeddingsBuilder::new(model.clone())
+            .documents(docs)?
+            .build()
+            .await?,
+        |doc| doc.id.clone(),
+    );
+
+    let results = store
+        .top_n::<Document>("Tell me about Rig", 1)
+        .await?;
+
+    println!("{:?}", results);
+    Ok(())
+}
+```
+
+<Tip>
+`InMemoryVectorStore` is not persistent. Documents are lost when the process exits. Use a companion crate for production workloads that need durability or scale beyond memory.
+</Tip>
+
+## Companion crates
+
+Each companion crate wraps a real database and implements `VectorStoreIndex` so the rest of your Rig code stays identical.
+
+<CardGroup cols={2}>
+  <Card title="rig-mongodb" icon="database">
+    Atlas Vector Search on MongoDB collections. Supports cosine, Euclidean, and dot-product similarity.
+  </Card>
+  <Card title="rig-lancedb" icon="table">
+    Embedded columnar vector database. Great for local analytics and offline workloads. Requires `protoc` to build.
+  </Card>
+  <Card title="rig-qdrant" icon="circle-dot">
+    Managed and self-hosted Qdrant. Full support for Qdrant's hybrid query API.
+  </Card>
+  <Card title="rig-neo4j" icon="share-nodes">
+    Graph database with vector search. Use when your documents have complex relationships.
+  </Card>
+  <Card title="rig-sqlite" icon="hard-drive">
+    SQLite with vector extensions. Zero-infrastructure local persistence.
+  </Card>
+  <Card title="rig-surrealdb" icon="database">
+    Multi-model database (document + graph + vector). Great for projects already using SurrealDB.
+  </Card>
+  <Card title="rig-milvus" icon="layer-group">
+    Milvus / Zilliz — purpose-built for billion-scale vector search.
+  </Card>
+  <Card title="rig-scylladb" icon="bolt">
+    ScyllaDB, a high-throughput Cassandra-compatible database with vector search support.
+  </Card>
+  <Card title="rig-s3vectors" icon="aws">
+    AWS S3 Vectors — serverless vector storage backed by Amazon S3.
+  </Card>
+  <Card title="rig-helixdb" icon="circle-nodes">
+    HelixDB, an embedded graph-vector store for local or edge deployments.
+  </Card>
+</CardGroup>
+
+## MongoDB
+
+```bash
+cargo add rig-mongodb rig-core
+```
+
+```rust
+use mongodb::{Client as MongoClient, options::ClientOptions};
+use rig::{
+    client::{EmbeddingsClient, ProviderClient},
+    embeddings::EmbeddingsBuilder,
+    providers::openai,
+    vector_store::VectorStoreIndex,
+};
+use rig_mongodb::{MongoDbVectorIndex, SearchParams};
+use serde::{Deserialize, Serialize};
+
+#[derive(rig::Embed, Clone, Deserialize, Serialize, Debug)]
+struct WordDefinition {
+    id: String,
+    #[embed]
+    definition: String,
+}
+
+#[tokio::main]
+async fn main() -> anyhow::Result<()> {
+    let openai = openai::Client::from_env();
+    let model = openai.embedding_model(openai::TEXT_EMBEDDING_3_SMALL);
+
+    let mongo = MongoClient::with_uri_str("mongodb://localhost:27017").await?;
+    let collection = mongo
+        .database("rig_demo")
+        .collection::<WordDefinition>("words");
+
+    // Build and store embeddings
+    let docs = vec![
+        WordDefinition { id: "1".into(), definition: "A Rust framework for LLM apps.".into() },
+    ];
+    let embeddings = EmbeddingsBuilder::new(model.clone())
+        .documents(docs)?
+        .build()
+        .await?;
+
+    // Insert with the helper provided by rig-mongodb
+    MongoDbVectorIndex::insert_documents(collection.clone(), embeddings).await?;
+
+    // Query
+    let index = MongoDbVectorIndex::new(
+        collection,
+        model,
+        "vector_index",
+        SearchParams::default(),
+    )
+    .await?;
+
+    let results = index
+        .top_n::<WordDefinition>("LLM framework", 3)
+        .await?;
+
+    for (score, _id, doc) in results {
+        println!("{score:.4}  {}", doc.definition);
+    }
+    Ok(())
+}
+```
+
+<Note>
+You must create a MongoDB Atlas Vector Search index named `"vector_index"` on the `embedding` field before querying. See the [MongoDB Atlas docs](https://www.mongodb.com/docs/atlas/atlas-vector-search/) for index creation steps.
+</Note>
+
+## LanceDB
+
+LanceDB requires the `protoc` Protobuf compiler to be installed on your build machine.
+
+```bash
+cargo add rig-lancedb rig-core
+```
+
+```rust
+use lancedb::connect;
+use rig::{
+    client::{EmbeddingsClient, ProviderClient},
+    providers::openai,
+    vector_store::VectorStoreIndex,
+};
+use rig_lancedb::{LanceDbVectorIndex, SearchParams};
+
+#[tokio::main]
+async fn main() -> anyhow::Result<()> {
+    let openai = openai::Client::from_env();
+    let model = openai.embedding_model(openai::TEXT_EMBEDDING_3_SMALL);
+
+    // Connect to a local LanceDB directory
+    let db = connect("./lancedb_data").execute().await?;
+    let table = db.open_table("my_table").execute().await?;
+
+    let index = LanceDbVectorIndex::new(table, model, "id", SearchParams::default()).await?;
+
+    let results = index.top_n::<serde_json::Value>("Rust memory safety", 3).await?;
+    for (score, id, doc) in results {
+        println!("{score:.4}  {id}  {doc}");
+    }
+    Ok(())
+}
+```
+
+## Qdrant
+
+```bash
+cargo add rig-qdrant rig-core
+```
+
+```rust
+use qdrant_client::{Qdrant, qdrant::QueryPointsBuilder};
+use rig::{
+    client::{EmbeddingsClient, ProviderClient},
+    providers::openai,
+    vector_store::VectorStoreIndex,
+};
+use rig_qdrant::QdrantVectorStore;
+
+#[tokio::main]
+async fn main() -> anyhow::Result<()> {
+    let openai = openai::Client::from_env();
+    let model = openai.embedding_model(openai::TEXT_EMBEDDING_3_SMALL);
+
+    let qdrant = Qdrant::from_url("http://localhost:6334").build()?;
+
+    let query_params = QueryPointsBuilder::new("my_collection")
+        .with_payload(true)
+        .build();
+
+    let store = QdrantVectorStore::new(qdrant, model, query_params);
+
+    let results = store
+        .top_n::<serde_json::Value>("Rust ownership", 3)
+        .await?;
+
+    for (score, id, doc) in results {
+        println!("{score:.4}  {id}  {doc}");
+    }
+    Ok(())
+}
+```
+
+## Implementing a custom vector store
+
+If none of the companion crates fit your backend, implement `VectorStoreIndex` directly. The trait requires two async methods:
+
+```rust
+use rig::vector_store::{
+    VectorStoreError, VectorStoreIndex,
+    request::{SearchFilter, VectorSearchRequest},
+};
+use serde::Deserialize;
+
+pub struct MyVectorStore {
+    // your database client here
+}
+
+impl VectorStoreIndex for MyVectorStore {
+    type Filter = rig::vector_store::request::NoFilter;
+
+    async fn top_n<T: for<'a> Deserialize<'a> + Send>(
+        &self,
+        req: VectorSearchRequest<Self::Filter>,
+    ) -> Result<Vec<(f64, String, T)>, VectorStoreError> {
+        // 1. Embed req.query using your model
+        // 2. Run a similarity search
+        // 3. Return (score, id, deserialized_doc) triples
+        todo!()
+    }
+
+    async fn top_n_ids(
+        &self,
+        req: VectorSearchRequest<Self::Filter>,
+    ) -> Result<Vec<(f64, String)>, VectorStoreError> {
+        // Same as top_n but only return (score, id)
+        todo!()
+    }
+}
+```
+
+<Tip>
+See the [AGENTS.md](https://github.com/0xPlaygrounds/rig/blob/main/AGENTS.md) contributor guide for the full implementation requirements, including WASM compatibility (`WasmCompatSend`/`WasmCompatSync`) and proper error types.
+</Tip>

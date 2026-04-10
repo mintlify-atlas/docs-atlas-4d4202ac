@@ -1,0 +1,136 @@
+---
+title: "Extract Structured Data from Text with Rig"
+description: "Use Rig's Extractor to parse free-form text into typed Rust structs automatically, with retry logic and token usage tracking built in."
+---
+
+Rig's `Extractor` wraps an agent in a structured-output loop: it tells the model to call a hidden `submit` tool whose schema is generated from your Rust type, then deserialises the tool arguments into that type. You get back a strongly-typed value without writing any JSON parsing code yourself.
+
+## How the extractor works
+
+Internally the `Extractor`:
+
+1. Builds an agent with a `submit` tool whose JSON Schema is derived from your target type via `schemars`.
+2. Sets `tool_choice = Required` so the model must call `submit`.
+3. Deserialises the `submit` arguments into `T`.
+4. Retries up to `retries` times if the model fails to call the tool or returns invalid JSON.
+
+Because the schema is generated at compile time from your struct's derive macros, the model always sees an accurate description of every field.
+
+## Define your target struct
+
+Your target type must derive `serde::Deserialize`, `serde::Serialize`, and `schemars::JsonSchema`. Use `#[schemars(required)]` on `Option<T>` fields to tell the model it must populate them even though they are technically optional in Rust.
+
+```rust
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Deserialize, JsonSchema, Serialize)]
+struct Person {
+    #[schemars(required)]
+    first_name: Option<String>,
+    #[schemars(required)]
+    last_name: Option<String>,
+    #[schemars(required)]
+    job: Option<String>,
+}
+```
+
+<Note>
+  Fields typed `Option<T>` with `#[schemars(required)]` let you express "the model should always try to fill this in, but the value may genuinely be absent in the source text." If the model cannot find the value it will set the field to `null`, which deserialises to `None`.
+</Note>
+
+## Create an extractor and call `extract`
+
+```rust
+use anyhow::Result;
+use rig::client::ProviderClient;
+use rig::providers::openai;
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    let client = openai::Client::from_env();
+    let extractor = client.extractor::<Person>(openai::GPT_4).build();
+
+    let person = extractor
+        .extract("Hello my name is John Doe! I am a software engineer.")
+        .await?;
+
+    println!("{}", serde_json::to_string_pretty(&person)?);
+    Ok(())
+}
+```
+
+`extract` returns `T` directly. If you need token usage information, use `extract_with_usage` instead.
+
+## Track token usage with `extract_with_usage`
+
+`extract_with_usage` returns an `ExtractionResponse<T>` that contains both the data and accumulated token usage across all retry attempts.
+
+```rust
+let response = extractor
+    .extract_with_usage("Jane Smith is a data scientist.")
+    .await?;
+
+println!("{}", serde_json::to_string_pretty(&response.data)?);
+println!("total tokens: {}", response.usage.total_tokens);
+```
+
+<Tip>
+  Usage accumulates across retries, so `response.usage` reflects the full cost of the extraction even when the model required more than one attempt.
+</Tip>
+
+## Full example
+
+```rust
+use anyhow::Result;
+use rig::client::ProviderClient;
+use rig::providers::openai;
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Deserialize, JsonSchema, Serialize)]
+struct Person {
+    #[schemars(required)]
+    first_name: Option<String>,
+    #[schemars(required)]
+    last_name: Option<String>,
+    #[schemars(required)]
+    job: Option<String>,
+}
+
+const FIRST_INPUT: &str = "Hello my name is John Doe! I am a software engineer.";
+const SECOND_INPUT: &str = "Jane Smith is a data scientist.";
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    let client = openai::Client::from_env();
+    let extractor = client.extractor::<Person>(openai::GPT_4).build();
+
+    // Simple extraction — returns T directly
+    let person = extractor.extract(FIRST_INPUT).await?;
+    println!("{}", serde_json::to_string_pretty(&person)?);
+
+    // Extraction with usage tracking — returns ExtractionResponse<T>
+    let response = extractor.extract_with_usage(SECOND_INPUT).await?;
+    println!("{}", serde_json::to_string_pretty(&response.data)?);
+    println!("total tokens: {}", response.usage.total_tokens);
+
+    Ok(())
+}
+```
+
+## Extractor builder options
+
+The `ExtractorBuilder` exposes several configuration methods:
+
+| Method | Description |
+|---|---|
+| `.preamble(str)` | Append additional instructions to the system prompt. |
+| `.context(str)` | Add a static context document to every request. |
+| `.max_tokens(u64)` | Cap the number of tokens the model may generate. |
+| `.retries(u64)` | Number of retry attempts on failure (default: `0`). |
+| `.dynamic_context(n, index)` | Attach a vector store index for RAG. |
+
+<Warning>
+  Choose a model that reliably follows tool-calling instructions. Smaller or less capable models may fail to call the `submit` tool consistently and will exhaust retries. GPT-4-class models or equivalent are recommended.
+</Warning>

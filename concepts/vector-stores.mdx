@@ -1,0 +1,215 @@
+---
+title: "Vector Stores: Semantic Knowledge Bases for RAG Agents"
+description: "Learn how Rig's VectorStoreIndex trait and InMemoryVectorStore power semantic search and RAG agents with embedding-based retrieval."
+keywords: ["vector store", "rag", "embeddings", "semantic search", "in-memory", "retrieval", "VectorStoreIndex"]
+---
+
+Vector stores are the persistence layer behind Retrieval-Augmented Generation (RAG) in Rig. They hold documents alongside their embedding vectors and expose similarity search so agents can retrieve relevant context at prompt time. Rig defines a small set of traits that any backend can implement, plus an `InMemoryVectorStore` that works without external infrastructure.
+
+## Core traits
+
+### `VectorStoreIndex`
+
+`VectorStoreIndex` is the query interface — it lets you search a vector store by semantic similarity:
+
+```rust
+pub trait VectorStoreIndex: WasmCompatSend + WasmCompatSync {
+    type Filter: SearchFilter + WasmCompatSend + WasmCompatSync;
+
+    /// Returns the top N most similar documents as (score, id, document) tuples.
+    fn top_n<T: for<'a> Deserialize<'a> + WasmCompatSend>(
+        &self,
+        req: VectorSearchRequest<Self::Filter>,
+    ) -> impl Future<Output = Result<Vec<(f64, String, T)>, VectorStoreError>>;
+
+    /// Returns the top N most similar document IDs as (score, id) tuples.
+    fn top_n_ids(
+        &self,
+        req: VectorSearchRequest<Self::Filter>,
+    ) -> impl Future<Output = Result<Vec<(f64, String)>, VectorStoreError>>;
+}
+```
+
+The `Filter` associated type lets each backend expose its own query capabilities (field filters, metadata conditions, etc.) while remaining type-safe.
+
+### `InsertDocuments`
+
+`InsertDocuments` is the write interface for backends that support it:
+
+```rust
+pub trait InsertDocuments: WasmCompatSend + WasmCompatSync {
+    fn insert_documents<Doc: Serialize + Embed + WasmCompatSend>(
+        &self,
+        documents: Vec<(Doc, OneOrMany<Embedding>)>,
+    ) -> impl Future<Output = Result<(), VectorStoreError>>;
+}
+```
+
+### `VectorStoreIndexDyn`
+
+`VectorStoreIndexDyn` is the type-erased version of `VectorStoreIndex`. Rig uses it internally so agents can hold heterogeneous indexes without generic parameters. Any type that implements `VectorStoreIndex` automatically implements `VectorStoreIndexDyn`.
+
+## `InMemoryVectorStore`
+
+`InMemoryVectorStore` is a built-in vector store suitable for development, testing, and small-to-medium knowledge bases. It lives in `rig-core` — no extra crates needed.
+
+### Loading documents
+
+The quickest way to populate the store is to build embeddings with `EmbeddingsBuilder` and pass the result to a constructor:
+
+```rust
+use rig::embeddings::EmbeddingsBuilder;
+use rig::providers::openai;
+use rig::vector_store::in_memory_store::InMemoryVectorStore;
+use rig::{Embed};
+use serde::{Deserialize, Serialize};
+
+#[derive(Embed, Clone, Deserialize, Serialize)]
+struct WordDefinition {
+    id: String,
+    word: String,
+    #[embed]
+    definitions: Vec<String>,
+}
+
+let openai = openai::Client::from_env();
+let model = openai.embedding_model(openai::TEXT_EMBEDDING_ADA_002);
+
+let embeddings = EmbeddingsBuilder::new(model.clone())
+    .documents(sample_documents())?
+    .build()
+    .await?;
+
+// Use a custom ID extractor so IDs come from your own field
+let store = InMemoryVectorStore::from_documents_with_id_f(embeddings, |doc| doc.id.clone());
+```
+
+### Querying the index
+
+Obtain an index from the store, then call `top_n` or `top_n_ids`:
+
+```rust
+use rig::vector_store::{VectorStoreIndex, request::VectorSearchRequest};
+
+let index = store.index(model);
+
+let req = VectorSearchRequest::builder()
+    .query("What kind of money can I use in a fictional universe?")
+    .samples(1)
+    .build()?;
+
+// Returns (score, id, document) tuples
+let results = index.top_n::<WordDefinition>(req.clone()).await?;
+for (score, id, doc) in &results {
+    println!("{score:.4}  {id}  {}", doc.word);
+}
+
+// Returns (score, id) tuples — cheaper when you only need ids
+let id_results = index.top_n_ids(req).await?;
+```
+
+### Index strategies
+
+`InMemoryVectorStore` supports two index strategies:
+
+| Strategy | Description |
+|---|---|
+| `BruteForce` (default) | Exact nearest-neighbour search across all documents |
+| `LSH { num_tables, num_hyperplanes }` | Approximate nearest-neighbour using Locality-Sensitive Hashing — faster for large corpora |
+
+## How embeddings power RAG
+
+The flow from raw text to agent context looks like this:
+
+<Steps>
+  <Step title="Create an embedding model">
+    Obtain an `EmbeddingModel` from a provider client.
+    ```rust
+    let model = openai.embedding_model(openai::TEXT_EMBEDDING_ADA_002);
+    ```
+  </Step>
+  <Step title="Build embeddings">
+    Use `EmbeddingsBuilder` to embed your documents in batches. Batching respects `EmbeddingModel::MAX_DOCUMENTS` automatically.
+    ```rust
+    let embeddings = EmbeddingsBuilder::new(model.clone())
+        .documents(my_docs)?
+        .build()
+        .await?;
+    ```
+  </Step>
+  <Step title="Load into a vector store">
+    Store the documents and their vectors.
+    ```rust
+    let store = InMemoryVectorStore::from_documents(embeddings);
+    ```
+  </Step>
+  <Step title="Create an index">
+    An index bundles the store with the embedding model so it can embed query strings at search time.
+    ```rust
+    let index = store.index(model);
+    ```
+  </Step>
+  <Step title="Attach to an agent">
+    Pass the index to `.dynamic_context()`. Rig retrieves the `n` most relevant documents before each prompt.
+    ```rust
+    let agent = openai.agent(openai::GPT_4O)
+        .preamble("You are a helpful assistant.")
+        .dynamic_context(2, index)
+        .build();
+    ```
+  </Step>
+</Steps>
+
+## Using a vector store as a tool
+
+`VectorStoreIndex` automatically implements `Tool`, so you can give agents direct search access to a vector store without the automatic injection that `.dynamic_context()` provides:
+
+```rust
+// The generated tool is named "search_vector_store"
+// Parameters: { "query": string, "samples": integer, "threshold"?: number }
+let agent = openai.agent(openai::GPT_4O)
+    .tool(index)   // index implements Tool automatically
+    .build();
+```
+
+The model will call `search_vector_store` when it decides retrieval is needed, giving it agency over when to fetch context.
+
+## Error handling
+
+```rust
+pub enum VectorStoreError {
+    EmbeddingError(EmbeddingError),
+    JsonError(serde_json::Error),
+    DatastoreError(Box<dyn Error + Send + Sync>),
+    FilterError(FilterError),
+    MissingIdError(String),
+    ReqwestError(reqwest::Error),
+    ExternalAPIError(StatusCode, String),
+    BuilderError(String),
+}
+```
+
+## Companion crates
+
+Rig's companion crates wrap external vector store backends behind the same `VectorStoreIndex` trait:
+
+<CardGroup cols={2}>
+  <Card title="rig-mongodb" icon="database">
+    MongoDB Atlas Vector Search — production-grade, cloud-hosted.
+  </Card>
+  <Card title="rig-lancedb" icon="database">
+    LanceDB — embedded columnar store, great for local or edge deployments.
+  </Card>
+  <Card title="rig-qdrant" icon="database">
+    Qdrant — high-performance, self-hosted or cloud vector database.
+  </Card>
+  <Card title="rig-sqlite-vec" icon="database">
+    SQLite with `sqlite-vec` extension — lightweight, zero-infrastructure option.
+  </Card>
+</CardGroup>
+
+<Note>
+Because every companion crate implements `VectorStoreIndex`, you can switch backends by changing one line — the `Agent` and `Pipeline` code remains identical.
+</Note>
+
+See the [vector stores integration page](/integrations/vector-stores) for a full list and setup instructions.

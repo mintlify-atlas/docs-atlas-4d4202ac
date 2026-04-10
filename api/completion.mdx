@@ -1,0 +1,456 @@
+---
+title: "Completion API Reference"
+description: "Reference for CompletionModel, CompletionRequest, CompletionResponse, message types, ToolDefinition, ToolCall, and CompletionError in Rig."
+---
+
+The completion layer is the lowest-level interface between your application and an LLM provider. It covers the `CompletionModel` trait that every provider implements, the `CompletionRequest` that is sent to a provider, the `CompletionResponse` that comes back, and all message and tool types used in between.
+
+Most applications interact with these types indirectly through `Agent` or the `Prompt`/`Chat` traits. You work with this layer directly when you need fine-grained control — for example, injecting provider-specific parameters, inspecting raw responses, or implementing a custom provider.
+
+```rust
+use rig::{
+    completion::{CompletionModel, CompletionRequestBuilder},
+    providers::openai,
+};
+
+let openai = openai::Client::from_env();
+let model = openai.completion_model("gpt-4o");
+
+let response = model
+    .completion_request("What is Rust?")
+    .preamble("You are a concise technical writer.".to_string())
+    .temperature(0.5)
+    .send()
+    .await?;
+```
+
+---
+
+## CompletionModel trait
+
+```rust
+pub trait CompletionModel: Clone + WasmCompatSend + WasmCompatSync {
+    type Response: WasmCompatSend + WasmCompatSync + Serialize + DeserializeOwned;
+    type StreamingResponse: Clone
+        + Unpin
+        + WasmCompatSend
+        + WasmCompatSync
+        + Serialize
+        + DeserializeOwned
+        + GetTokenUsage;
+    type Client;
+
+    fn make(client: &Self::Client, model: impl Into<String>) -> Self;
+
+    fn completion(
+        &self,
+        request: CompletionRequest,
+    ) -> impl Future<Output = Result<CompletionResponse<Self::Response>, CompletionError>>
+    + WasmCompatSend;
+
+    fn stream(
+        &self,
+        request: CompletionRequest,
+    ) -> impl Future<Output = Result<StreamingCompletionResponse<Self::StreamingResponse>, CompletionError>>
+    + WasmCompatSend;
+
+    fn completion_request(&self, prompt: impl Into<Message>) -> CompletionRequestBuilder<Self>;
+}
+```
+
+The core trait all provider completion models implement.
+
+<ParamField path="type Response" type="associated type">
+  The raw provider-specific response type returned inside `CompletionResponse<T>`. Useful for accessing provider-specific fields not captured in the generic response.
+</ParamField>
+
+<ParamField path="type StreamingResponse" type="associated type">
+  The per-chunk type emitted during a streaming completion. Must implement `GetTokenUsage` so accumulated token counts are available after the stream ends.
+</ParamField>
+
+<ParamField path="completion(request)" type="async fn">
+  Sends a complete request to the provider and returns the full response.
+</ParamField>
+
+<ParamField path="stream(request)" type="async fn">
+  Sends a request and returns a streaming response. Chunks are emitted as `StreamingResponse` items.
+</ParamField>
+
+<ParamField path="completion_request(prompt)" type="fn -> CompletionRequestBuilder<Self>">
+  Convenience constructor that starts a `CompletionRequestBuilder` for this model. Equivalent to `CompletionRequestBuilder::new(model.clone(), prompt)`.
+</ParamField>
+
+---
+
+## CompletionRequest
+
+```rust
+#[derive(Debug, Clone)]
+pub struct CompletionRequest {
+    pub model: Option<String>,
+    pub preamble: Option<String>,
+    pub chat_history: OneOrMany<Message>,
+    pub documents: Vec<Document>,
+    pub tools: Vec<ToolDefinition>,
+    pub temperature: Option<f64>,
+    pub max_tokens: Option<u64>,
+    pub tool_choice: Option<ToolChoice>,
+    pub additional_params: Option<serde_json::Value>,
+    pub output_schema: Option<schemars::Schema>,
+}
+```
+
+The normalized request sent to a completion provider. Built by `CompletionRequestBuilder::build()`.
+
+<ParamField path="model" type="Option<String>">
+  Per-request model override. When set, takes precedence over the model that owns the builder.
+</ParamField>
+
+<ParamField path="preamble" type="Option<String>">
+  Legacy system prompt field. New code should instead insert a `Message::System` as the first element of `chat_history`. When built via `CompletionRequestBuilder`, the preamble is automatically converted to a leading system message.
+</ParamField>
+
+<ParamField path="chat_history" type="OneOrMany<Message>">
+  The full conversation including the final user prompt. Always contains at least one message (the prompt itself).
+</ParamField>
+
+<ParamField path="documents" type="Vec<Document>">
+  RAG context documents attached to the request. Providers that support documents natively pass them through; others fold them into a user message.
+</ParamField>
+
+<ParamField path="tools" type="Vec<ToolDefinition>">
+  Tool schemas the model may call.
+</ParamField>
+
+<ParamField path="temperature" type="Option<f64>">
+  Sampling temperature.
+</ParamField>
+
+<ParamField path="max_tokens" type="Option<u64>">
+  Maximum completion tokens.
+</ParamField>
+
+<ParamField path="tool_choice" type="Option<ToolChoice>">
+  Whether the model must call a tool, may call a tool, or is prohibited from calling tools.
+</ParamField>
+
+<ParamField path="additional_params" type="Option<serde_json::Value>">
+  Provider-specific JSON parameters merged into the final API request body.
+</ParamField>
+
+<ParamField path="output_schema" type="Option<schemars::Schema>">
+  JSON Schema for structured output. Providers supporting native structured outputs constrain the model response to this schema.
+</ParamField>
+
+---
+
+## CompletionRequestBuilder
+
+```rust
+pub struct CompletionRequestBuilder<M: CompletionModel> { /* ... */ }
+```
+
+A builder for constructing and optionally sending a `CompletionRequest`. Returned by `CompletionModel::completion_request()`.
+
+### Builder methods
+
+<ParamField path=".preamble(preamble: String)" type="Self">
+  Sets the system prompt. At `build()` time it is prepended as a `Message::System`.
+</ParamField>
+
+<ParamField path=".model(model: impl Into<String>)" type="Self">
+  Overrides the model identifier for this single request.
+</ParamField>
+
+<ParamField path=".message(message: Message)" type="Self">
+  Appends one message to the conversation history.
+</ParamField>
+
+<ParamField path=".messages(messages: impl IntoIterator<Item = Message>)" type="Self">
+  Appends multiple messages.
+</ParamField>
+
+<ParamField path=".document(document: Document)" type="Self">
+  Appends one context document.
+</ParamField>
+
+<ParamField path=".documents(documents: impl IntoIterator<Item = Document>)" type="Self">
+  Appends multiple context documents.
+</ParamField>
+
+<ParamField path=".tool(tool: ToolDefinition)" type="Self">
+  Appends a tool definition.
+</ParamField>
+
+<ParamField path=".tools(tools: Vec<ToolDefinition>)" type="Self">
+  Appends multiple tool definitions.
+</ParamField>
+
+<ParamField path=".provider_tool(tool: ProviderToolDefinition)" type="Self">
+  Appends a provider-hosted tool (e.g. OpenAI's built-in web search).
+</ParamField>
+
+<ParamField path=".temperature(temperature: f64)" type="Self">
+  Sets the sampling temperature.
+</ParamField>
+
+<ParamField path=".max_tokens(max_tokens: u64)" type="Self">
+  Sets the maximum output token count.
+</ParamField>
+
+<ParamField path=".tool_choice(tool_choice: ToolChoice)" type="Self">
+  Sets the tool-use policy for this request.
+</ParamField>
+
+<ParamField path=".additional_params(params: serde_json::Value)" type="Self">
+  Merges additional provider-specific parameters (deep merge with existing params).
+</ParamField>
+
+<ParamField path=".output_schema(schema: schemars::Schema)" type="Self">
+  Attaches a JSON Schema for structured output.
+</ParamField>
+
+<ParamField path=".build()" type="CompletionRequest">
+  Finalizes the builder and returns the `CompletionRequest`. Consumes the builder.
+</ParamField>
+
+<ParamField path=".send()" type="async fn -> Result<CompletionResponse<M::Response>, CompletionError>">
+  Builds and immediately sends the request.
+</ParamField>
+
+<ParamField path=".stream()" type="async fn -> Result<StreamingCompletionResponse<M::StreamingResponse>, CompletionError>">
+  Builds and immediately sends the request in streaming mode.
+</ParamField>
+
+---
+
+## CompletionResponse
+
+```rust
+#[derive(Debug)]
+pub struct CompletionResponse<T> {
+    pub choice: OneOrMany<AssistantContent>,
+    pub usage: Usage,
+    pub raw_response: T,
+    pub message_id: Option<String>,
+}
+```
+
+<ResponseField name="choice" type="OneOrMany<AssistantContent>">
+  One or more content blocks returned by the model. Each block is either text, a tool call, a reasoning block, or an image.
+</ResponseField>
+
+<ResponseField name="usage" type="Usage">
+  Token counts for the request and response.
+</ResponseField>
+
+<ResponseField name="raw_response" type="T">
+  The provider-native response object. Deserialize this for provider-specific fields not exposed in the generic response.
+</ResponseField>
+
+<ResponseField name="message_id" type="Option<String>">
+  Provider-assigned message identifier (e.g. the `msg_` ID from the OpenAI Responses API). Used to pair reasoning inputs with outputs in multi-turn conversations.
+</ResponseField>
+
+---
+
+## Usage
+
+```rust
+#[derive(Debug, PartialEq, Eq, Clone, Copy, Serialize, Deserialize)]
+pub struct Usage {
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub total_tokens: u64,
+    pub cached_input_tokens: u64,
+    pub cache_creation_input_tokens: u64,
+}
+```
+
+Token counts for a completion. Fields are `0` when the provider did not supply usage data.
+
+`Usage` implements `Add` and `AddAssign` so you can accumulate usage across multiple calls.
+
+---
+
+## Message
+
+```rust
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+#[serde(tag = "role", rename_all = "lowercase")]
+pub enum Message {
+    System { content: String },
+    User { content: OneOrMany<UserContent> },
+    Assistant { id: Option<String>, content: OneOrMany<AssistantContent> },
+}
+```
+
+A single conversation turn. Serializes with a `"role"` tag matching the LLM chat format used by most providers.
+
+Convenience constructors: `Message::system(text)`, `Message::user(text)`, `Message::assistant(text)`, `Message::tool_result(id, content)`.
+
+`String`, `&str`, and several content types implement `From<T> for Message`, so you can pass them directly to any function that accepts `impl Into<Message>`.
+
+### UserContent
+
+```rust
+pub enum UserContent {
+    Text(Text),
+    ToolResult(ToolResult),
+    Image(Image),
+    Audio(Audio),
+    Video(Video),
+    Document(Document),
+}
+```
+
+Content variants in a user message. Use the helpers on `UserContent` (`text`, `image_base64`, `image_url`, `audio`, `document`, etc.) rather than constructing variants directly.
+
+### AssistantContent
+
+```rust
+pub enum AssistantContent {
+    Text(Text),
+    ToolCall(ToolCall),
+    Reasoning(Reasoning),
+    Image(Image),
+}
+```
+
+Content variants in an assistant message. `Text` and `ToolCall` are the most common. `Reasoning` is emitted by models with extended thinking (e.g. Claude).
+
+---
+
+## ToolDefinition
+
+```rust
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+pub struct ToolDefinition {
+    pub name: String,
+    pub description: String,
+    pub parameters: serde_json::Value,
+}
+```
+
+The schema of a tool sent to the provider. `parameters` must be a valid JSON Schema object describing the tool's argument type.
+
+<ParamField path="name" type="String">
+  Unique tool name the model uses to reference this tool.
+</ParamField>
+
+<ParamField path="description" type="String">
+  Natural-language description helping the model decide when to call the tool.
+</ParamField>
+
+<ParamField path="parameters" type="serde_json::Value">
+  JSON Schema object describing the tool arguments. Derive with `schemars::schema_for!(MyArgs)` and serialize to a `serde_json::Value`.
+</ParamField>
+
+---
+
+## ToolCall
+
+```rust
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+pub struct ToolCall {
+    pub id: String,
+    pub call_id: Option<String>,
+    pub function: ToolFunction,
+    pub signature: Option<String>,
+    pub additional_params: Option<serde_json::Value>,
+}
+
+pub struct ToolFunction {
+    pub name: String,
+    pub arguments: serde_json::Value,
+}
+```
+
+A tool invocation produced by the model. `id` is the provider-assigned call identifier. `function.arguments` is the JSON-encoded argument object.
+
+<Note>
+When handling tool calls manually, parse `function.arguments` with `serde_json::from_value::<MyArgs>(call.function.arguments)` to get a typed argument struct.
+</Note>
+
+---
+
+## ToolChoice
+
+```rust
+#[derive(Default, Clone, Debug, Deserialize, Serialize, PartialEq)]
+#[serde(rename_all = "snake_case")]
+pub enum ToolChoice {
+    #[default]
+    Auto,
+    None,
+    Required,
+    Specific { function_names: Vec<String> },
+}
+```
+
+Controls whether the model must call a tool in its response.
+
+| Variant | Behavior |
+|---|---|
+| `Auto` (default) | Model decides whether to call a tool |
+| `None` | Tool calls are prohibited |
+| `Required` | Model must call at least one tool |
+| `Specific` | Model must call one of the named tools |
+
+---
+
+## Document
+
+```rust
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct Document {
+    pub id: String,
+    pub text: String,
+    pub additional_props: HashMap<String, String>,
+}
+```
+
+A context document attached to a completion request. The `Display` impl wraps the document in `<file id: ...>` tags for text-based providers.
+
+---
+
+## CompletionError
+
+```rust
+pub enum CompletionError {
+    HttpError(#[from] http_client::Error),
+    JsonError(#[from] serde_json::Error),
+    UrlError(#[from] url::ParseError),
+    RequestError(#[from] Box<dyn std::error::Error + Send + Sync + 'static>),
+    ResponseError(String),
+    ProviderError(String),
+}
+```
+
+<ResponseField name="HttpError" type="http_client::Error">
+  Network-level error: connection refused, timeout, TLS failure, etc.
+</ResponseField>
+
+<ResponseField name="JsonError" type="serde_json::Error">
+  Serialization or deserialization failure.
+</ResponseField>
+
+<ResponseField name="UrlError" type="url::ParseError">
+  The provider base URL or path is malformed.
+</ResponseField>
+
+<ResponseField name="RequestError" type="Box<dyn Error>">
+  General error while building the request, such as failure to fetch dynamic context from a vector store.
+</ResponseField>
+
+<ResponseField name="ResponseError" type="String">
+  The provider returned a response that could not be parsed.
+</ResponseField>
+
+<ResponseField name="ProviderError" type="String">
+  The provider returned an error response (e.g. rate limit exceeded, invalid API key).
+</ResponseField>
+
+<Warning>
+On WASM targets, `RequestError` does not carry `Send + Sync` bounds. Use `WasmCompatSend`/`WasmCompatSync` in your own error types to maintain cross-platform compatibility.
+</Warning>

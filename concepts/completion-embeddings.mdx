@@ -1,0 +1,272 @@
+---
+title: "Completions and Embeddings: Core LLM Model Interfaces"
+description: "Understand the CompletionModel and EmbeddingModel traits — Rig's provider-agnostic interfaces for text generation and vector embedding."
+keywords: ["completion", "embedding", "llm", "provider", "model", "trait", "chat", "prompt", "vector"]
+---
+
+Completions and embeddings are the two foundational model interactions in Rig. Completions generate text from a prompt; embeddings convert text into dense numerical vectors for semantic search and retrieval. Both are defined as Rust traits so you can swap providers without changing application logic.
+
+## Completion models
+
+### The `CompletionModel` trait
+
+`CompletionModel` is the low-level interface between Rig and a provider's API. Every provider implementation — OpenAI, Anthropic, Cohere, Gemini, and others — implements this trait.
+
+```rust
+pub trait CompletionModel: Clone + WasmCompatSend + WasmCompatSync {
+    type Response: Serialize + DeserializeOwned + WasmCompatSend + WasmCompatSync;
+    type StreamingResponse: Clone + Unpin + WasmCompatSend + WasmCompatSync + ...;
+    type Client;
+
+    fn make(client: &Self::Client, model: impl Into<String>) -> Self;
+
+    fn completion(
+        &self,
+        request: CompletionRequest,
+    ) -> impl Future<Output = Result<CompletionResponse<Self::Response>, CompletionError>>;
+
+    fn stream(
+        &self,
+        request: CompletionRequest,
+    ) -> impl Future<Output = Result<StreamingCompletionResponse<Self::StreamingResponse>, CompletionError>>;
+}
+```
+
+Key properties:
+
+- `Response` is provider-specific (e.g. the raw OpenAI JSON struct). `CompletionResponse<T>` wraps it alongside a provider-agnostic `choice` and token `usage`.
+- `stream` mirrors `completion` but returns a streaming response.
+- Both methods accept a `CompletionRequest` — a fully normalised request value that carries the prompt, chat history, documents, tools, temperature, and output schema.
+
+### High-level traits
+
+Most application code never calls `CompletionModel::completion` directly. Instead you use the three higher-level traits that `Agent` implements:
+
+| Trait | Signature | Use case |
+|---|---|---|
+| `Prompt` | `prompt(msg) -> String` | Single-shot: no history, no customisation |
+| `Chat` | `chat(msg, history) -> String` | Conversational: pass prior turns |
+| `Completion<M>` | `completion(msg, history) -> CompletionRequestBuilder<M>` | Fully customisable: modify request before sending |
+
+```rust
+use rig::completion::{Prompt, Chat, Completion};
+use rig::providers::openai;
+
+let client = openai::Client::from_env();
+
+// Prompt — simplest path
+let agent = client.agent(openai::GPT_4O).build();
+let answer = agent.prompt("What is Rust?").await?;
+
+// Completion — inspect or override every field before sending
+let builder = agent
+    .completion("What is Rust?", vec![])
+    .await?;
+
+let response = builder
+    .temperature(0.2)
+    .max_tokens(512)
+    .send()
+    .await?;
+```
+
+### Using `CompletionModel` directly
+
+You can obtain a model handle from a provider client and call it without building an `Agent`. This is useful for one-off requests or when you need the raw provider response.
+
+```rust
+use rig::client::{CompletionClient, ProviderClient};
+use rig::providers::openai;
+
+let openai = openai::Client::from_env();
+let model = openai.completion_model(openai::GPT_4O);
+
+let request = model
+    .completion_request("Who are you?")
+    .preamble("You are Marvin from Hitchhiker's Guide.".to_string())
+    .temperature(0.5)
+    .build();
+
+let response = model.completion(request).await?;
+// response.choice contains the model's answer(s)
+// response.raw_response is the provider-native struct
+// response.usage has token counts
+```
+
+### `CompletionRequest` fields
+
+`CompletionRequest` is the canonical request value passed to every `CompletionModel`:
+
+| Field | Type | Description |
+|---|---|---|
+| `chat_history` | `OneOrMany<Message>` | Full message list including the final prompt |
+| `preamble` | `Option<String>` | Legacy system prompt field (injected as `Message::System`) |
+| `documents` | `Vec<Document>` | Context documents injected into the request |
+| `tools` | `Vec<ToolDefinition>` | Tool schemas the model may call |
+| `temperature` | `Option<f64>` | Sampling temperature |
+| `max_tokens` | `Option<u64>` | Maximum tokens in the response |
+| `tool_choice` | `Option<ToolChoice>` | Force or suppress tool use |
+| `output_schema` | `Option<Schema>` | JSON schema for structured output |
+| `additional_params` | `Option<Value>` | Provider-specific extra parameters |
+
+### Errors
+
+`CompletionError` covers the full error surface:
+
+```rust
+pub enum CompletionError {
+    HttpError(http_client::Error),
+    JsonError(serde_json::Error),
+    UrlError(url::ParseError),
+    RequestError(Box<dyn Error + Send + Sync>),
+    ResponseError(String),
+    ProviderError(String),
+}
+```
+
+`PromptError` wraps `CompletionError` and adds tool-related failures and multi-turn loop termination:
+
+```rust
+pub enum PromptError {
+    CompletionError(CompletionError),
+    ToolError(ToolSetError),
+    ToolServerError(Box<ToolServerError>),
+    MaxTurnsError { max_turns, chat_history, prompt },
+    PromptCancelled { chat_history, reason },
+}
+```
+
+---
+
+## Embedding models
+
+### The `EmbeddingModel` trait
+
+`EmbeddingModel` generates dense vector representations of text. These vectors power semantic search in vector stores and are used when building RAG agents.
+
+```rust
+pub trait EmbeddingModel: WasmCompatSend + WasmCompatSync {
+    const MAX_DOCUMENTS: usize;
+
+    type Client;
+
+    fn make(client: &Self::Client, model: impl Into<String>, dims: Option<usize>) -> Self;
+
+    fn ndims(&self) -> usize;
+
+    fn embed_texts(
+        &self,
+        texts: impl IntoIterator<Item = String> + WasmCompatSend,
+    ) -> impl Future<Output = Result<Vec<Embedding>, EmbeddingError>>;
+
+    fn embed_text(
+        &self,
+        text: &str,
+    ) -> impl Future<Output = Result<Embedding, EmbeddingError>>;
+}
+```
+
+Important constants and methods:
+
+- `MAX_DOCUMENTS` — the provider's batch limit; `EmbeddingsBuilder` respects this automatically.
+- `ndims()` — dimensionality of the output vector (e.g. 1536 for `text-embedding-ada-002`).
+- `embed_texts` — preferred for batches; `embed_text` is a convenience wrapper around it.
+
+### The `Embedding` struct
+
+```rust
+pub struct Embedding {
+    /// The source text that was embedded (for debugging).
+    pub document: String,
+    /// The embedding vector.
+    pub vec: Vec<f64>,
+}
+```
+
+### Building embeddings with `EmbeddingsBuilder`
+
+`EmbeddingsBuilder` handles batching, custom `Embed` derives, and document ID assignment:
+
+```rust
+use rig::embeddings::EmbeddingsBuilder;
+use rig::providers::openai;
+use rig::vector_store::in_memory_store::InMemoryVectorStore;
+
+let openai = openai::Client::from_env();
+let model = openai.embedding_model(openai::TEXT_EMBEDDING_ADA_002);
+
+let embeddings = EmbeddingsBuilder::new(model.clone())
+    .document("A flurbo is a green alien.")?
+    .document("A glarb-glarb is an ancient farming tool.")?
+    .build()
+    .await?;
+
+let store = InMemoryVectorStore::from_documents(embeddings);
+```
+
+For structured documents, derive `Embed` and mark the fields to embed with `#[embed]`:
+
+```rust
+use rig::Embed;
+use serde::{Deserialize, Serialize};
+
+#[derive(Embed, Clone, Deserialize, Serialize)]
+struct WordDefinition {
+    id: String,
+    word: String,
+    #[embed]                        // only these fields are embedded
+    definitions: Vec<String>,
+}
+```
+
+### Embedding errors
+
+```rust
+pub enum EmbeddingError {
+    HttpError(http_client::Error),
+    JsonError(serde_json::Error),
+    UrlError(url::ParseError),
+    DocumentError(Box<dyn Error + Send + Sync>),
+    ResponseError(String),
+    ProviderError(String),
+}
+```
+
+---
+
+## Provider clients
+
+Provider clients implement both `CompletionClient` and `EmbeddingClient` (where the provider supports them), giving you convenient factory methods:
+
+```rust
+use rig::client::{CompletionClient, ProviderClient};
+use rig::providers::openai;
+
+let openai = openai::Client::from_env();
+
+// Get a completion model handle
+let model = openai.completion_model(openai::GPT_4O);
+
+// Get an embedding model handle
+let embedder = openai.embedding_model(openai::TEXT_EMBEDDING_ADA_002);
+
+// Build an agent directly from the client
+let agent = openai.agent(openai::GPT_4O).preamble("...").build();
+```
+
+<Note>
+Not all providers support embeddings. Refer to the [Providers integration page](/integrations/providers) for a capability matrix.
+</Note>
+
+## Choosing between `Prompt` and `CompletionModel`
+
+Use `Prompt` (via `Agent`) when you want Rig to manage the full request lifecycle — context injection, tool dispatch, multi-turn loops. Use `CompletionModel` directly when you need to inspect or transform the raw provider response, build custom retry logic, or work below the abstraction layer.
+
+<CardGroup cols={2}>
+  <Card title="Agent / Prompt" icon="robot">
+    Handles tool dispatch, dynamic context, multi-turn loops, and structured output. The right default for most applications.
+  </Card>
+  <Card title="CompletionModel directly" icon="microchip">
+    Full access to the provider response, request customisation at every level. Use when you need to go below the abstraction.
+  </Card>
+</CardGroup>

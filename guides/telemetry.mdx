@@ -1,0 +1,271 @@
+---
+title: "OpenTelemetry Tracing for LLM Applications"
+description: "Configure OpenTelemetry tracing in Rig to capture GenAI semantic convention spans, token usage, tool calls, and agent execution for any OTel backend."
+---
+
+Rig instruments its agent loop and completion calls with structured `tracing` spans that follow the [OpenTelemetry GenAI semantic conventions](https://opentelemetry.io/docs/specs/semconv/gen-ai/). You connect these spans to any OpenTelemetry-compatible backend — Jaeger, Tempo, Langfuse, Honeycomb, and others — by configuring a `tracing_opentelemetry` layer on your subscriber.
+
+## Span attributes emitted
+
+Rig records the following attributes on its spans:
+
+| Attribute | Description |
+|---|---|
+| `gen_ai.operation.name` | Operation type: `invoke_agent`, `chat`, or `execute_tool`. |
+| `gen_ai.agent.name` | The name of the agent, if set via `.name()`. |
+| `gen_ai.system_instructions` | The agent preamble / system prompt. |
+| `gen_ai.prompt` | The text of the user prompt. |
+| `gen_ai.completion` | The final text response from the model. |
+| `gen_ai.request.model` | The model identifier sent to the provider. |
+| `gen_ai.response.id` | The provider-assigned response ID. |
+| `gen_ai.response.model` | The model identifier returned in the response. |
+| `gen_ai.input.messages` | JSON-serialised input message list. |
+| `gen_ai.output.messages` | JSON-serialised output message list. |
+| `gen_ai.usage.input_tokens` | Prompt token count. |
+| `gen_ai.usage.output_tokens` | Completion token count. |
+| `gen_ai.usage.cache_read.input_tokens` | Cache-read token count (where supported). |
+| `gen_ai.usage.cache_creation.input_tokens` | Cache-creation token count (where supported). |
+| `gen_ai.tool.name` | Tool function name (on `execute_tool` spans). |
+| `gen_ai.tool.call.id` | Provider-assigned tool call ID. |
+| `gen_ai.tool.call.arguments` | JSON-serialised tool arguments. |
+| `gen_ai.tool.call.result` | Serialised tool return value. |
+
+## Setting up tracing with an OTLP exporter
+
+<Steps>
+
+<Step title="Add dependencies">
+
+```toml
+[dependencies]
+rig-core = "*"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+tracing-opentelemetry = "0.28"
+opentelemetry = "0.27"
+opentelemetry_sdk = { version = "0.27", features = ["rt-tokio"] }
+opentelemetry-otlp = { version = "0.27", features = ["http-proto", "reqwest-client"] }
+```
+
+</Step>
+
+<Step title="Build the OTLP span exporter">
+
+```rust
+use opentelemetry_otlp::WithExportConfig;
+use opentelemetry_sdk::trace::SdkTracerProvider;
+use opentelemetry_sdk::Resource;
+
+let exporter = opentelemetry_otlp::SpanExporter::builder()
+    .with_http()
+    .with_protocol(opentelemetry_otlp::Protocol::HttpBinary)
+    .build()?;
+
+let provider = SdkTracerProvider::builder()
+    .with_batch_exporter(exporter)
+    .with_resource(Resource::builder().with_service_name("my-rig-app").build())
+    .build();
+```
+
+By default the OTLP exporter sends to `http://localhost:4318`. Override the endpoint with the `OTEL_EXPORTER_OTLP_ENDPOINT` environment variable or by calling `.with_endpoint("https://...")` on the builder.
+
+</Step>
+
+<Step title="Register the tracing subscriber">
+
+Combine the OpenTelemetry layer with a format layer and an `EnvFilter` so you can control log levels at runtime without recompiling.
+
+```rust
+use opentelemetry::trace::TracerProvider;
+use tracing::Level;
+use tracing_subscriber::layer::SubscriberExt;
+use tracing_subscriber::util::SubscriberInitExt;
+
+let tracer = provider.tracer("my-service");
+let otel_layer = tracing_opentelemetry::layer().with_tracer(tracer);
+
+let filter_layer = tracing_subscriber::filter::EnvFilter::builder()
+    .with_default_directive(Level::INFO.into())
+    .from_env_lossy();
+
+let fmt_layer = tracing_subscriber::fmt::layer().pretty();
+
+tracing_subscriber::registry()
+    .with(filter_layer)
+    .with(fmt_layer)
+    .with(otel_layer)
+    .init();
+```
+
+</Step>
+
+<Step title="Shut down the provider on exit">
+
+Always flush and shut down the tracer provider before your process exits to ensure all buffered spans are exported.
+
+```rust
+let _ = provider.shutdown();
+```
+
+</Step>
+
+</Steps>
+
+## Token usage tracking
+
+Token usage is recorded on both `invoke_agent` and `chat` spans. On `invoke_agent` spans the usage is the sum across all turns in a multi-turn conversation. This makes it straightforward to compute per-request cost in your observability platform by querying `gen_ai.usage.input_tokens` and `gen_ai.usage.output_tokens`.
+
+The `SpanCombinator` trait (implemented on `tracing::Span`) provides the recording helpers:
+
+```rust
+span.record_token_usage(&response.usage);
+span.record_response_metadata(&raw_response);
+span.record_model_input(&messages);
+span.record_model_output(&choices);
+```
+
+These are called automatically by Rig's agent internals. You only need them if you are building a custom provider integration.
+
+## Full example
+
+```rust
+use std::time::Duration;
+
+use anyhow::Result;
+use opentelemetry::trace::TracerProvider;
+use opentelemetry_otlp::WithExportConfig;
+use opentelemetry_sdk::Resource;
+use opentelemetry_sdk::trace::SdkTracerProvider;
+use rig::prelude::*;
+use rig::{
+    completion::{Prompt, ToolDefinition},
+    providers,
+    tool::Tool,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+use tracing::Level;
+use tracing_subscriber::layer::SubscriberExt;
+use tracing_subscriber::util::SubscriberInitExt;
+
+#[derive(Deserialize)]
+struct OperationArgs {
+    x: i32,
+    y: i32,
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("Math error")]
+struct MathError;
+
+#[derive(Deserialize, Serialize)]
+struct Adder;
+
+impl Tool for Adder {
+    const NAME: &'static str = "add";
+    type Error = MathError;
+    type Args = OperationArgs;
+    type Output = i32;
+
+    async fn definition(&self, _prompt: String) -> ToolDefinition {
+        ToolDefinition {
+            name: "add".to_string(),
+            description: "Add x and y together".to_string(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "x": { "type": "number", "description": "The first number to add" },
+                    "y": { "type": "number", "description": "The second number to add" }
+                },
+                "required": ["x", "y"],
+            }),
+        }
+    }
+
+    async fn call(&self, args: Self::Args) -> Result<Self::Output, Self::Error> {
+        Ok(args.x + args.y)
+    }
+}
+
+#[derive(Deserialize, Serialize)]
+struct Subtract;
+
+impl Tool for Subtract {
+    const NAME: &'static str = "subtract";
+    type Error = MathError;
+    type Args = OperationArgs;
+    type Output = i32;
+
+    async fn definition(&self, _prompt: String) -> ToolDefinition {
+        serde_json::from_value(json!({
+            "name": "subtract",
+            "description": "Subtract y from x (i.e.: x - y)",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "x": { "type": "number", "description": "The number to subtract from" },
+                    "y": { "type": "number", "description": "The number to subtract" }
+                },
+                "required": ["x", "y"],
+            },
+        }))
+        .expect("Tool Definition")
+    }
+
+    async fn call(&self, args: Self::Args) -> Result<Self::Output, Self::Error> {
+        let result = args.x - args.y;
+        // A brief delay allows observability platforms to order spans correctly
+        // when tool execution is sub-millisecond.
+        tokio::time::sleep(Duration::from_micros(1)).await;
+        Ok(result)
+    }
+}
+
+#[tokio::main]
+async fn main() -> Result<(), anyhow::Error> {
+    let exporter = opentelemetry_otlp::SpanExporter::builder()
+        .with_http()
+        .with_protocol(opentelemetry_otlp::Protocol::HttpBinary)
+        .build()?;
+
+    let provider = SdkTracerProvider::builder()
+        .with_batch_exporter(exporter)
+        .with_resource(Resource::builder().with_service_name("rig-demo").build())
+        .build();
+
+    let tracer = provider.tracer("readme_example");
+    let otel_layer = tracing_opentelemetry::layer().with_tracer(tracer);
+
+    let filter_layer = tracing_subscriber::filter::EnvFilter::builder()
+        .with_default_directive(Level::INFO.into())
+        .from_env_lossy();
+
+    tracing_subscriber::registry()
+        .with(filter_layer)
+        .with(tracing_subscriber::fmt::layer().pretty())
+        .with(otel_layer)
+        .init();
+
+    let openai_client = providers::openai::Client::from_env();
+
+    let calculator_agent = openai_client
+        .agent(providers::openai::GPT_4O)
+        .preamble("You are a calculator here to help the user perform arithmetic operations. Use the tools provided to answer the user's question.")
+        .max_tokens(1024)
+        .tool(Adder)
+        .tool(Subtract)
+        .build();
+
+    println!(
+        "OpenAI Calculator Agent: {}",
+        calculator_agent.prompt("Calculate 2 - 5").await?
+    );
+
+    let _ = provider.shutdown();
+    Ok(())
+}
+```
+
+<Tip>
+  If tool execution is very fast (under one millisecond), some observability backends may display spans in the wrong order due to clock precision. Adding a minimal `tokio::time::sleep(Duration::from_micros(1))` inside the tool keeps trace order consistent. In production this is rarely an issue because real tools — HTTP calls, database queries, MCP servers — take far longer.
+</Tip>

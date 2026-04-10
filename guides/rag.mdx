@@ -1,0 +1,221 @@
+---
+title: "Build a RAG Agent with Vector Search"
+description: "Learn how to embed documents, store them in a vector index, and wire up a RAG agent that retrieves relevant context before answering."
+---
+
+Retrieval-Augmented Generation (RAG) lets your agent look up relevant documents at query time instead of relying solely on the model's training data. Rig makes this straightforward: you embed your documents with any `EmbeddingModel`, load them into an `InMemoryVectorStore`, and attach the index to an agent via `dynamic_context`. On every prompt the agent automatically retrieves the most relevant documents and injects them into the completion request.
+
+<Steps>
+
+<Step title="Add dependencies">
+
+Add the following to your `Cargo.toml`:
+
+```toml
+[dependencies]
+rig-core = { version = "*", features = [] }
+tokio = { version = "1", features = ["full"] }
+serde = { version = "1", features = ["derive"] }
+anyhow = "1"
+tracing-subscriber = "0.3"
+```
+
+</Step>
+
+<Step title="Define an embeddable document type">
+
+Derive `Embed` on your struct and mark the fields you want vectorised with `#[embed]`. Rig will concatenate those fields and send them to the embedding model.
+
+```rust
+use rig::{Embed};
+use serde::Serialize;
+
+#[derive(Embed, Serialize, Clone, Debug, Eq, PartialEq, Default)]
+struct WordDefinition {
+    id: String,
+    word: String,
+    // Only this field is embedded — the others ride along as metadata.
+    #[embed]
+    definitions: Vec<String>,
+}
+```
+
+<Note>
+  Fields that are not tagged with `#[embed]` are stored alongside the vector but are not used for similarity search. Include identifiers, titles, and any metadata you want returned with results.
+</Note>
+
+</Step>
+
+<Step title="Generate embeddings and build the vector store">
+
+`EmbeddingsBuilder` batches your documents and sends them to the embedding model. `InMemoryVectorStore::from_documents` accepts the resulting embeddings and builds an in-process index.
+
+```rust
+use rig::{
+    embeddings::EmbeddingsBuilder,
+    providers::openai,
+    vector_store::in_memory_store::InMemoryVectorStore,
+};
+
+let openai_client = openai::Client::from_env();
+let embedding_model = openai_client.embedding_model(openai::TEXT_EMBEDDING_ADA_002);
+
+let embeddings = EmbeddingsBuilder::new(embedding_model.clone())
+    .documents(vec![
+        WordDefinition {
+            id: "doc0".to_string(),
+            word: "flurbo".to_string(),
+            definitions: vec![
+                "1. *flurbo* (name): A green alien that lives on cold planets.".to_string(),
+                "2. *flurbo* (name): A fictional digital currency from Rick and Morty.".to_string(),
+            ],
+        },
+        WordDefinition {
+            id: "doc1".to_string(),
+            word: "glarb-glarb".to_string(),
+            definitions: vec![
+                "1. *glarb-glarb* (noun): An ancient farming tool from planet Jiro.".to_string(),
+                "2. *glarb-glarb* (noun): A creature from the swampy marshlands of planet Glibbo.".to_string(),
+            ],
+        },
+    ])?
+    .build()
+    .await?;
+
+let vector_store = InMemoryVectorStore::from_documents(embeddings);
+```
+
+</Step>
+
+<Step title="Create the RAG agent">
+
+Call `.index(embedding_model)` on the vector store to get a searchable index, then pass it to `.dynamic_context(n, index)` on the agent builder. The first argument controls how many documents are retrieved per query.
+
+```rust
+use rig::completion::Prompt;
+
+let index = vector_store.index(embedding_model);
+
+let rag_agent = openai_client
+    .agent(openai::GPT_4O)
+    .preamble("
+        You are a dictionary assistant here to assist the user in understanding
+        the meaning of words. You will find additional non-standard word
+        definitions that could be useful below.
+    ")
+    .dynamic_context(1, index)
+    .build();
+```
+
+</Step>
+
+<Step title="Prompt the agent">
+
+Call `.prompt()` just as you would on any other agent. Rig embeds the query, retrieves the top-`n` documents, and prepends them to the completion request transparently.
+
+```rust
+let response = rag_agent
+    .prompt("What does \"glarb-glarb\" mean?")
+    .await?;
+
+println!("{response}");
+```
+
+</Step>
+
+</Steps>
+
+## Full example
+
+The complete working program from the Rig examples directory:
+
+```rust
+use rig::prelude::*;
+use rig::providers::openai::client::Client;
+use rig::{
+    Embed, completion::Prompt, embeddings::EmbeddingsBuilder, providers::openai,
+    vector_store::in_memory_store::InMemoryVectorStore,
+};
+use serde::Serialize;
+
+#[derive(Embed, Serialize, Clone, Debug, Eq, PartialEq, Default)]
+struct WordDefinition {
+    id: String,
+    word: String,
+    #[embed]
+    definitions: Vec<String>,
+}
+
+#[tokio::main]
+async fn main() -> Result<(), anyhow::Error> {
+    tracing_subscriber::fmt()
+        .with_max_level(tracing::Level::DEBUG)
+        .with_target(false)
+        .init();
+
+    let openai_client = Client::from_env();
+    let embedding_model = openai_client.embedding_model(openai::TEXT_EMBEDDING_ADA_002);
+
+    let embeddings = EmbeddingsBuilder::new(embedding_model.clone())
+        .documents(vec![
+            WordDefinition {
+                id: "doc0".to_string(),
+                word: "flurbo".to_string(),
+                definitions: vec![
+                    "1. *flurbo* (name): A flurbo is a green alien that lives on cold planets.".to_string(),
+                    "2. *flurbo* (name): A fictional digital currency from Rick and Morty.".to_string(),
+                ],
+            },
+            WordDefinition {
+                id: "doc1".to_string(),
+                word: "glarb-glarb".to_string(),
+                definitions: vec![
+                    "1. *glarb-glarb* (noun): An ancient tool used to farm the land on planet Jiro.".to_string(),
+                    "2. *glarb-glarb* (noun): A fictional creature from the swampy marshlands of planet Glibbo.".to_string(),
+                ],
+            },
+            WordDefinition {
+                id: "doc2".to_string(),
+                word: "linglingdong".to_string(),
+                definitions: vec![
+                    "1. *linglingdong* (noun): A term used by moon inhabitants to describe humans.".to_string(),
+                    "2. *linglingdong* (noun): A rare mystical instrument from the Nebulon Mountain Ranges.".to_string(),
+                ],
+            },
+        ])?
+        .build()
+        .await?;
+
+    let vector_store = InMemoryVectorStore::from_documents(embeddings);
+    let index = vector_store.index(embedding_model);
+
+    let rag_agent = openai_client
+        .agent(openai::GPT_4O)
+        .preamble("
+            You are a dictionary assistant here to assist the user in understanding
+            the meaning of words. You will find additional non-standard word
+            definitions that could be useful below.
+        ")
+        .dynamic_context(1, index)
+        .build();
+
+    let response = rag_agent.prompt("What does \"glarb-glarb\" mean?").await?;
+    println!("{response}");
+
+    Ok(())
+}
+```
+
+## How `dynamic_context` works
+
+When the agent receives a prompt it:
+
+1. Embeds the prompt text using the same model that was used to build the index.
+2. Runs a nearest-neighbour search against the vector store.
+3. Injects the top-`n` matching documents as `Document` entries in the completion request, before the user message.
+
+The number you pass as the first argument to `dynamic_context` is the number of documents retrieved. Start with `1`–`3` and increase it if the agent misses relevant context.
+
+<Tip>
+  For production workloads, swap `InMemoryVectorStore` for a persistent backend such as `rig-lancedb` or `rig-mongodb`. The agent builder API is identical — only the store construction changes.
+</Tip>

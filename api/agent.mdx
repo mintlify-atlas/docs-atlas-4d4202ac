@@ -1,0 +1,391 @@
+---
+title: "Agent API Reference"
+description: "Complete reference for the Agent struct, AgentBuilder, and the Prompt, Chat, and Completion traits in Rig. Covers builder methods, tool attachment, and RAG setup."
+---
+
+The `Agent` struct is the primary building block for LLM-powered applications in Rig. It combines a completion model with a system prompt (preamble), static context documents, optional tools, and optional RAG-based dynamic context. Agents implement the `Prompt`, `Chat`, `Completion`, and `TypedPrompt` traits, giving you multiple interaction patterns from a single abstraction.
+
+Agents are always constructed through `AgentBuilder`, which is accessed via `client.agent("model-name")` on any provider client.
+
+```rust
+use rig::{completion::Prompt, providers::openai};
+
+let openai = openai::Client::from_env();
+
+let agent = openai
+    .agent("gpt-4o")
+    .preamble("You are a helpful assistant.")
+    .temperature(0.7)
+    .build();
+
+let response = agent.prompt("Hello!").await?;
+```
+
+---
+
+## Agent struct
+
+```rust
+#[non_exhaustive]
+pub struct Agent<M, P = ()>
+where
+    M: CompletionModel,
+    P: PromptHook<M>,
+```
+
+An LLM agent combining a model with configuration. `M` is the completion model type; `P` is an optional prompt hook (defaults to `()`).
+
+<ParamField path="name" type="Option<String>">
+  Optional name used for logging and debugging, and as the tool name when the agent is used as a sub-agent tool.
+</ParamField>
+
+<ParamField path="description" type="Option<String>">
+  Optional description, primarily used when the agent is exposed as a tool inside an agent workflow.
+</ParamField>
+
+<ParamField path="model" type="Arc<M>">
+  The underlying completion model. Wrapped in `Arc` so the agent can be cloned cheaply.
+</ParamField>
+
+<ParamField path="preamble" type="Option<String>">
+  The system prompt injected as the first `Message::System` in every request.
+</ParamField>
+
+<ParamField path="static_context" type="Vec<Document>">
+  Documents that are always attached to every completion request.
+</ParamField>
+
+<ParamField path="temperature" type="Option<f64>">
+  Sampling temperature forwarded to the provider.
+</ParamField>
+
+<ParamField path="max_tokens" type="Option<u64>">
+  Maximum response tokens forwarded to the provider. Required when using Anthropic models.
+</ParamField>
+
+<ParamField path="additional_params" type="Option<serde_json::Value>">
+  Arbitrary JSON merged into the provider request for provider-specific options.
+</ParamField>
+
+<ParamField path="tool_server_handle" type="ToolServerHandle">
+  Handle to the background tool server that dispatches tool calls during multi-turn execution.
+</ParamField>
+
+<ParamField path="dynamic_context" type="DynamicContextStore">
+  Vector stores queried at prompt time to fetch relevant context documents via RAG.
+</ParamField>
+
+<ParamField path="tool_choice" type="Option<ToolChoice>">
+  Forces the model to call a tool (`Required`), prohibits tool calls (`None`), or leaves it up to the model (`Auto`).
+</ParamField>
+
+<ParamField path="default_max_turns" type="Option<usize>">
+  Default maximum number of agentic turns before `PromptError::MaxTurnsError` is returned.
+</ParamField>
+
+<ParamField path="hook" type="Option<P>">
+  Default prompt hook applied to all requests unless overridden per-request with `.with_hook()`.
+</ParamField>
+
+<ParamField path="output_schema" type="Option<schemars::Schema>">
+  JSON Schema constraining the model output. Providers with native structured-output support will enforce this schema.
+</ParamField>
+
+---
+
+## AgentBuilder
+
+```rust
+pub struct AgentBuilder<M, P = (), ToolState = NoToolConfig>
+where
+    M: CompletionModel,
+    P: PromptHook<M>,
+```
+
+Constructs an `Agent` using the builder pattern. The `ToolState` type parameter uses a typestate to enforce that tool configuration is done through exactly one path: either `.tool()` / `.tools()` / `.dynamic_tools()` (transitions to `WithBuilderTools`), or `.tool_server_handle()` (transitions to `WithToolServerHandle`).
+
+### Constructor
+
+```rust
+pub fn new(model: M) -> AgentBuilder<M, (), NoToolConfig>
+```
+
+Creates a new builder wrapping the given completion model.
+
+### Configuration methods
+
+These methods are available on all `AgentBuilder` states.
+
+<ParamField path=".name(name: &str)" type="Self">
+  Sets the agent's name used for logging and as the sub-agent tool name.
+</ParamField>
+
+<ParamField path=".description(description: &str)" type="Self">
+  Sets the agent's description, surfaced in the tool definition when the agent is used as a tool.
+</ParamField>
+
+<ParamField path=".preamble(preamble: &str)" type="Self">
+  Sets the system prompt.
+</ParamField>
+
+<ParamField path=".append_preamble(doc: &str)" type="Self">
+  Appends to the existing system prompt, separated by a newline.
+</ParamField>
+
+<ParamField path=".without_preamble()" type="Self">
+  Clears the system prompt.
+</ParamField>
+
+<ParamField path=".context(doc: &str)" type="Self">
+  Adds a static context document always included in every request.
+</ParamField>
+
+<ParamField path=".dynamic_context(sample: usize, index: impl VectorStoreIndexDyn)" type="Self">
+  Adds a RAG source. At prompt time, `sample` documents are fetched from `index` using the prompt text as the query.
+</ParamField>
+
+<ParamField path=".temperature(temperature: f64)" type="Self">
+  Sets the sampling temperature.
+</ParamField>
+
+<ParamField path=".max_tokens(max_tokens: u64)" type="Self">
+  Sets the maximum number of output tokens. Required for Anthropic providers.
+</ParamField>
+
+<ParamField path=".additional_params(params: serde_json::Value)" type="Self">
+  Merges additional provider-specific JSON parameters into each request.
+</ParamField>
+
+<ParamField path=".tool_choice(tool_choice: ToolChoice)" type="Self">
+  Controls whether the model must use a tool, may use a tool, or is prohibited from using tools.
+</ParamField>
+
+<ParamField path=".default_max_turns(default_max_turns: usize)" type="Self">
+  Sets the default maximum agentic loop depth.
+</ParamField>
+
+<ParamField path=".output_schema::<T>()" type="Self" required={false}>
+  Derives the output JSON Schema from type `T: JsonSchema` and attaches it to every request.
+</ParamField>
+
+<ParamField path=".output_schema_raw(schema: schemars::Schema)" type="Self">
+  Attaches an arbitrary JSON Schema directly.
+</ParamField>
+
+<ParamField path=".hook(hook: P2)" type="AgentBuilder<M, P2, ToolState>">
+  Sets the default prompt hook. All prompt requests use this hook unless overridden.
+</ParamField>
+
+### Tool configuration methods
+
+The following methods are only available when `ToolState = NoToolConfig`. Calling any of them transitions the builder to `WithBuilderTools`.
+
+<ParamField path=".tool(tool: impl Tool + 'static)" type="AgentBuilder<M, P, WithBuilderTools>">
+  Adds a static tool and transitions to `WithBuilderTools`.
+</ParamField>
+
+<ParamField path=".tools(tools: Vec<Box<dyn ToolDyn>>)" type="AgentBuilder<M, P, WithBuilderTools>">
+  Adds multiple boxed tools. Useful for runtime-dynamic tool collections.
+</ParamField>
+
+<ParamField path=".dynamic_tools(sample, index, toolset)" type="AgentBuilder<M, P, WithBuilderTools>">
+  Adds a RAG-driven tool source. At prompt time, `sample` tools are fetched from `index` and made available to the model.
+</ParamField>
+
+<ParamField path=".tool_server_handle(handle: ToolServerHandle)" type="AgentBuilder<M, P, WithToolServerHandle>">
+  Provides a pre-existing `ToolServerHandle`, disabling all `.tool()` methods. Use this to share a single tool server across multiple agents.
+</ParamField>
+
+### Build
+
+```rust
+// NoToolConfig or WithToolServerHandle
+pub fn build(self) -> Agent<M, P>
+
+// WithBuilderTools
+pub fn build(self) -> Agent<M, P>
+```
+
+Consumes the builder and returns a fully configured `Agent`.
+
+---
+
+## Prompt trait
+
+```rust
+pub trait Prompt: WasmCompatSend + WasmCompatSync {
+    fn prompt(
+        &self,
+        prompt: impl Into<Message> + WasmCompatSend,
+    ) -> impl IntoFuture<Output = Result<String, PromptError>, IntoFuture: WasmCompatSend>;
+}
+```
+
+High-level one-shot prompt interface. Returns the model's text response as a `String`. If the model responds with a tool call, the tool is executed and the loop continues until a text response is returned.
+
+```rust
+let response: String = agent.prompt("What is 2 + 2?").await?;
+```
+
+---
+
+## Chat trait
+
+```rust
+pub trait Chat: WasmCompatSend + WasmCompatSync {
+    fn chat<I, T>(
+        &self,
+        prompt: impl Into<Message> + WasmCompatSend,
+        chat_history: I,
+    ) -> impl Future<Output = Result<String, PromptError>> + WasmCompatSend
+    where
+        I: IntoIterator<Item = T> + WasmCompatSend,
+        T: Into<Message>;
+}
+```
+
+Like `Prompt`, but accepts prior conversation turns as `chat_history`. Useful for stateful multi-turn conversations where you maintain history externally.
+
+```rust
+let history = vec![
+    Message::user("Hi"),
+    Message::assistant("Hello! How can I help?"),
+];
+let response = agent.chat("Tell me more", history).await?;
+```
+
+---
+
+## Completion trait
+
+```rust
+pub trait Completion<M: CompletionModel> {
+    fn completion<I, T>(
+        &self,
+        prompt: impl Into<Message> + WasmCompatSend,
+        chat_history: I,
+    ) -> impl Future<Output = Result<CompletionRequestBuilder<M>, CompletionError>>
+    + WasmCompatSend
+    where
+        I: IntoIterator<Item = T> + WasmCompatSend,
+        T: Into<Message>;
+}
+```
+
+Low-level interface that returns a `CompletionRequestBuilder` pre-populated with the agent's configuration. Use this when you need to override request parameters (such as temperature) on a per-call basis before sending.
+
+```rust
+let response = agent
+    .completion("Prompt", vec![])
+    .await?
+    .temperature(0.9)  // override the agent default
+    .send()
+    .await?;
+```
+
+<Note>
+Fields already set by the agent (preamble, tools, context, etc.) are present in the returned builder. Calling the same setter on the builder **overwrites** the agent's value.
+</Note>
+
+---
+
+## TypedPrompt trait
+
+```rust
+pub trait TypedPrompt: WasmCompatSend + WasmCompatSync {
+    type TypedRequest<T>: IntoFuture<Output = Result<T, StructuredOutputError>>
+    where
+        T: JsonSchema + DeserializeOwned + WasmCompatSend + 'static;
+
+    fn prompt_typed<T>(
+        &self,
+        prompt: impl Into<Message> + WasmCompatSend,
+    ) -> Self::TypedRequest<T>
+    where
+        T: JsonSchema + DeserializeOwned + WasmCompatSend;
+}
+```
+
+Typed structured-output interface. The JSON Schema for `T` is automatically generated and sent to the provider. Providers that support native structured outputs constrain the response to match the schema; the response is then deserialized into `T`.
+
+```rust
+#[derive(Debug, Deserialize, JsonSchema)]
+struct WeatherForecast {
+    city: String,
+    temperature_f: f64,
+    conditions: String,
+}
+
+let agent = client.agent("gpt-4o").build();
+
+// Type inferred from the binding
+let forecast: WeatherForecast = agent
+    .prompt_typed("What is the weather in New York?")
+    .await?;
+```
+
+<ResponseField name="Ok(T)" type="T">
+  The model's response deserialized into the target type.
+</ResponseField>
+
+<ResponseField name="Err(StructuredOutputError)" type="StructuredOutputError">
+  Returned when the prompt fails or the response cannot be deserialized.
+
+  <Expandable title="StructuredOutputError variants">
+    - `PromptError(Box<PromptError>)` — the underlying prompt failed
+    - `DeserializationError(serde_json::Error)` — the response could not be parsed into `T`
+    - `EmptyResponse` — the model returned no content
+  </Expandable>
+</ResponseField>
+
+---
+
+## PromptError
+
+```rust
+pub enum PromptError {
+    CompletionError(#[from] CompletionError),
+    ToolError(#[from] ToolSetError),
+    ToolServerError(#[from] Box<ToolServerError>),
+    MaxTurnsError { max_turns: usize, chat_history: Box<Vec<Message>>, prompt: Box<Message> },
+    PromptCancelled { chat_history: Vec<Message>, reason: String },
+}
+```
+
+<ResponseField name="CompletionError" type="CompletionError">
+  The underlying completion request failed.
+</ResponseField>
+
+<ResponseField name="ToolError" type="ToolSetError">
+  A tool call failed during multi-turn execution.
+</ResponseField>
+
+<ResponseField name="ToolServerError" type="Box<ToolServerError>">
+  An error occurred inside the tool server process.
+</ResponseField>
+
+<ResponseField name="MaxTurnsError" type="struct">
+  The agentic loop exceeded `max_turns`. The accumulated `chat_history` and the original `prompt` are returned so you can resume or inspect state.
+</ResponseField>
+
+<ResponseField name="PromptCancelled" type="struct">
+  A prompt hook or interrupt terminated the loop early. Includes `reason` and the `chat_history` at the time of cancellation.
+</ResponseField>
+
+---
+
+## Using an Agent as a Tool
+
+`Agent<M>` implements `Tool` automatically (when `P = ()`), allowing one agent to call another as a sub-agent. The outer agent's tool name defaults to `"agent_tool"` or the value of `.name()`, and the description is built from `.name()`, `.description()`, and `.preamble()`.
+
+```rust
+let researcher = openai.agent("gpt-4o")
+    .name("researcher")
+    .preamble("You are a research specialist.")
+    .build();
+
+let orchestrator = openai.agent("gpt-4o")
+    .preamble("You are an orchestrator.")
+    .tool(researcher)
+    .build();
+```

@@ -1,0 +1,455 @@
+---
+title: "LLM Provider Integrations: 20+ Models Supported in Rig"
+description: "Connect Rig to OpenAI, Anthropic, Gemini, Groq, Mistral, Ollama, xAI, and 14 more LLM providers with a single, uniform client call."
+---
+
+Rig ships with built-in support for over 20 LLM providers directly in `rig-core`. Every provider follows the same client pattern: create a `Client`, call `.agent()` or `.completion_model()`, and build. No provider-specific wiring needed.
+
+The table below shows every supported provider, the environment variable it reads, and whether it also supports embeddings.
+
+| Provider | Module | Env Var | Embeddings |
+|---|---|---|---|
+| OpenAI | `providers::openai` | `OPENAI_API_KEY` | Yes |
+| Anthropic | `providers::anthropic` | `ANTHROPIC_API_KEY` | No |
+| Google Gemini | `providers::gemini` | `GEMINI_API_KEY` | Yes |
+| Cohere | `providers::cohere` | `COHERE_API_KEY` | Yes |
+| Groq | `providers::groq` | `GROQ_API_KEY` | No |
+| Mistral | `providers::mistral` | `MISTRAL_API_KEY` | Yes |
+| Ollama | `providers::ollama` | `OLLAMA_API_BASE_URL` | Yes |
+| xAI (Grok) | `providers::xai` | `XAI_API_KEY` | No |
+| DeepSeek | `providers::deepseek` | `DEEPSEEK_API_KEY` | No |
+| Perplexity | `providers::perplexity` | `PERPLEXITY_API_KEY` | No |
+| Moonshot | `providers::moonshot` | `MOONSHOT_API_KEY` | No |
+| Together AI | `providers::together` | `TOGETHER_API_KEY` | No |
+| Voyage AI | `providers::voyageai` | `VOYAGE_API_KEY` | Yes |
+| HuggingFace | `providers::huggingface` | `HUGGINGFACE_API_KEY` | Yes |
+| Hyperbolic | `providers::hyperbolic` | `HYPERBOLIC_API_KEY` | No |
+| OpenRouter | `providers::openrouter` | `OPENROUTER_API_KEY` | No |
+| Azure OpenAI | `providers::azure` | `AZURE_OPENAI_API_KEY` | No |
+| Galadriel | `providers::galadriel` | `GALADRIEL_API_KEY` | No |
+| Mira | `providers::mira` | `MIRA_API_KEY` | No |
+| Llamafile | `providers::llamafile` | *(no key required)* | No |
+
+<Note>
+**Companion crates** — Amazon Bedrock (`rig-bedrock`), FastEmbed (`rig-fastembed`), and Vertex AI (`rig-vertexai`) are separate crates that are not part of `rig-core`. Add them to your `Cargo.toml` when you need them.
+</Note>
+
+## Provider configurations
+
+<Tabs>
+  <Tab title="OpenAI">
+OpenAI is the default client used in most Rig examples. The Responses API is used by default; call `.completions_api()` to switch to the Chat Completions API.
+
+```bash
+export OPENAI_API_KEY="sk-..."
+```
+
+```toml
+[dependencies]
+rig-core = "*"
+tokio = { version = "1", features = ["full"] }
+```
+
+```rust
+use rig::{client::ProviderClient, completion::Prompt, providers::openai};
+
+#[tokio::main]
+async fn main() -> anyhow::Result<()> {
+    // Reads OPENAI_API_KEY from the environment
+    let client = openai::Client::from_env();
+
+    let agent = client
+        .agent(openai::GPT_4O)
+        .preamble("You are a helpful assistant.")
+        .build();
+
+    let response = agent.prompt("What is the capital of France?").await?;
+    println!("{response}");
+    Ok(())
+}
+```
+
+**Available models:** `GPT_5_2`, `GPT_5_1`, `GPT_4O`, `GPT_4O_MINI`, `GPT_4_TURBO`, `O3`, `O4_MINI`
+
+**Embedding models:** `TEXT_EMBEDDING_3_LARGE`, `TEXT_EMBEDDING_3_SMALL`, `TEXT_EMBEDDING_ADA_002`
+  </Tab>
+  <Tab title="Anthropic">
+Anthropic's Claude models are accessed via `providers::anthropic`. The client uses the `x-api-key` header and sends the `anthropic-version` header automatically.
+
+```bash
+export ANTHROPIC_API_KEY="sk-ant-..."
+```
+
+```rust
+use rig::{client::ProviderClient, completion::Prompt, providers::anthropic};
+
+#[tokio::main]
+async fn main() -> anyhow::Result<()> {
+    // Reads ANTHROPIC_API_KEY from the environment
+    let client = anthropic::Client::from_env();
+
+    let agent = client
+        .agent(anthropic::CLAUDE_4_SONNET)
+        .preamble("You are a helpful assistant.")
+        .build();
+
+    let response = agent.prompt("Explain Rust's ownership model briefly.").await?;
+    println!("{response}");
+    Ok(())
+}
+```
+
+To enable beta features or pin the API version, use the builder:
+
+```rust
+use rig::providers::anthropic;
+
+let client = anthropic::Client::builder()
+    .api_key("sk-ant-...")
+    .anthropic_beta("prompt-caching-2024-07-31")
+    .build()?;
+```
+
+**Available models:** `CLAUDE_4_OPUS`, `CLAUDE_4_SONNET`, `CLAUDE_3_5_HAIKU`
+  </Tab>
+  <Tab title="Gemini">
+Google Gemini passes the API key as a query parameter (`?key=...`) rather than a header. The client handles this transparently.
+
+```bash
+export GEMINI_API_KEY="AIza..."
+```
+
+```rust
+use rig::{client::ProviderClient, completion::Prompt, providers::gemini};
+
+#[tokio::main]
+async fn main() -> anyhow::Result<()> {
+    // Reads GEMINI_API_KEY from the environment
+    let client = gemini::Client::from_env();
+
+    let agent = client
+        .agent(gemini::GEMINI_2_5_FLASH)
+        .preamble("You are a helpful assistant.")
+        .build();
+
+    let response = agent.prompt("What is quantum entanglement?").await?;
+    println!("{response}");
+    Ok(())
+}
+```
+
+**Available models:** `GEMINI_2_5_PRO_PREVIEW_06_05`, `GEMINI_2_5_FLASH`, `GEMINI_2_0_FLASH`, `GEMINI_2_0_FLASH_LITE`
+
+**Embedding models:** `EMBEDDING_004`, `EMBEDDING_001`
+  </Tab>
+  <Tab title="Cohere">
+Cohere supports both chat completion and embedding generation.
+
+```bash
+export COHERE_API_KEY="..."
+```
+
+```rust
+use rig::{client::ProviderClient, completion::Prompt, providers::cohere};
+
+#[tokio::main]
+async fn main() -> anyhow::Result<()> {
+    // Reads COHERE_API_KEY from the environment
+    let client = cohere::Client::from_env();
+
+    let agent = client
+        .agent(cohere::COMMAND_R_PLUS)
+        .preamble("You are a helpful assistant.")
+        .build();
+
+    let response = agent.prompt("Summarize the water cycle.").await?;
+    println!("{response}");
+    Ok(())
+}
+```
+
+**Available models:** `COMMAND_R_PLUS`, `COMMAND_R`, `COMMAND`
+  </Tab>
+  <Tab title="Groq">
+Groq runs open-source models (Llama, Gemma, Mixtral) with extremely low latency via its LPU inference hardware.
+
+```bash
+export GROQ_API_KEY="gsk_..."
+```
+
+```rust
+use rig::{client::ProviderClient, completion::Prompt, providers::groq};
+
+#[tokio::main]
+async fn main() -> anyhow::Result<()> {
+    // Reads GROQ_API_KEY from the environment
+    let client = groq::Client::from_env();
+
+    let agent = client
+        .agent(groq::LLAMA_3_1_8B_INSTANT)
+        .preamble("You are a helpful assistant.")
+        .build();
+
+    let response = agent.prompt("What is the speed of light?").await?;
+    println!("{response}");
+    Ok(())
+}
+```
+
+**Available models:** `LLAMA_3_1_8B_INSTANT`, `LLAMA_3_70B_8192`, `MIXTRAL_8X7B_32768`, `GEMMA2_9B_IT`, `DEEPSEEK_R1_DISTILL_LLAMA_70B`
+  </Tab>
+  <Tab title="Mistral">
+Mistral AI provides frontier open and proprietary models with strong multilingual and coding performance.
+
+```bash
+export MISTRAL_API_KEY="..."
+```
+
+```rust
+use rig::{client::ProviderClient, completion::Prompt, providers::mistral};
+
+#[tokio::main]
+async fn main() -> anyhow::Result<()> {
+    // Reads MISTRAL_API_KEY from the environment
+    let client = mistral::Client::from_env();
+
+    let agent = client
+        .agent("mistral-large-latest")
+        .preamble("You are a helpful assistant.")
+        .build();
+
+    let response = agent.prompt("Translate 'hello world' into French.").await?;
+    println!("{response}");
+    Ok(())
+}
+```
+
+**Embedding models:** Mistral also exposes embedding endpoints; use `client.embedding_model("mistral-embed")`.
+  </Tab>
+  <Tab title="Ollama">
+Ollama runs models locally. No API key is required. The default base URL is `http://localhost:11434`.
+
+```bash
+# Optional: override the default base URL
+export OLLAMA_API_BASE_URL="http://localhost:11434"
+```
+
+```rust
+use rig::{
+    client::{Nothing, ProviderClient},
+    completion::Prompt,
+    providers::ollama,
+};
+
+#[tokio::main]
+async fn main() -> anyhow::Result<()> {
+    // No API key needed — connects to local Ollama instance
+    let client = ollama::Client::builder()
+        .api_key(Nothing)
+        .build()?;
+
+    let agent = client
+        .agent("qwen2.5:14b")
+        .preamble("You are a helpful assistant.")
+        .build();
+
+    let response = agent.prompt("Entertain me!").await?;
+    println!("{response}");
+    Ok(())
+}
+```
+
+Ollama also supports embeddings. Pass the model name and dimensionality explicitly:
+
+```rust
+let emb_model = client.embedding_model(ollama::NOMIC_EMBED_TEXT, 768);
+```
+
+**Built-in constants:** `LLAMA3_2`, `LLAVA`, `MISTRAL`, `ALL_MINILM`, `NOMIC_EMBED_TEXT`
+  </Tab>
+  <Tab title="xAI">
+xAI's Grok models are available via `providers::xai`.
+
+```bash
+export XAI_API_KEY="xai-..."
+```
+
+```rust
+use rig::{client::ProviderClient, completion::Prompt, providers::xai};
+
+#[tokio::main]
+async fn main() -> anyhow::Result<()> {
+    // Reads XAI_API_KEY from the environment
+    let client = xai::Client::from_env();
+
+    let agent = client
+        .agent(xai::GROK_3)
+        .preamble("You are a helpful assistant.")
+        .build();
+
+    let response = agent.prompt("What is 2 + 2?").await?;
+    println!("{response}");
+    Ok(())
+}
+```
+
+**Available models:** `GROK_4`, `GROK_3`, `GROK_3_FAST`, `GROK_3_MINI`, `GROK_3_MINI_FAST`, `GROK_2_1212`, `GROK_2_VISION_1212`
+  </Tab>
+  <Tab title="Others">
+All remaining providers in `rig-core` follow the same pattern. Set the environment variable, call `Client::from_env()`, and use `.agent()` or `.completion_model()`.
+
+**DeepSeek**
+
+```bash
+export DEEPSEEK_API_KEY="..."
+```
+
+```rust
+use rig::{client::ProviderClient, completion::Prompt, providers::deepseek};
+
+let client = deepseek::Client::from_env();
+let agent = client.agent("deepseek-chat").preamble("You are helpful.").build();
+```
+
+**Perplexity**
+
+```bash
+export PERPLEXITY_API_KEY="pplx-..."
+```
+
+```rust
+use rig::{client::ProviderClient, completion::Prompt, providers::perplexity};
+
+let client = perplexity::Client::from_env();
+let agent = client.agent("sonar").preamble("You are helpful.").build();
+```
+
+**Moonshot**
+
+```bash
+export MOONSHOT_API_KEY="..."
+```
+
+```rust
+use rig::{client::ProviderClient, completion::Prompt, providers::moonshot};
+
+let client = moonshot::Client::from_env();
+```
+
+**Together AI**
+
+```bash
+export TOGETHER_API_KEY="..."
+```
+
+```rust
+use rig::{client::ProviderClient, completion::Prompt, providers::together};
+
+let client = together::Client::from_env();
+```
+
+**Voyage AI** (embeddings-focused)
+
+```bash
+export VOYAGE_API_KEY="..."
+```
+
+```rust
+use rig::{client::ProviderClient, providers::voyageai};
+
+let client = voyageai::Client::from_env();
+let model = client.embedding_model("voyage-3");
+```
+
+**HuggingFace**
+
+```bash
+export HUGGINGFACE_API_KEY="hf_..."
+```
+
+```rust
+use rig::{client::ProviderClient, providers::huggingface};
+
+let client = huggingface::Client::from_env();
+```
+
+**Llamafile** (local, no key required)
+
+```rust
+use rig::providers::llamafile;
+
+// Connects to a running llamafile server at http://localhost:8080
+let client = llamafile::Client::new()?;
+```
+
+**Azure OpenAI**
+
+```bash
+export AZURE_OPENAI_API_KEY="..."
+```
+
+```rust
+use rig::providers::azure;
+
+let client = azure::Client::new("YOUR_KEY", "https://YOUR_RESOURCE.openai.azure.com", "YOUR_DEPLOYMENT")?;
+```
+
+**OpenRouter**
+
+```bash
+export OPENROUTER_API_KEY="sk-or-..."
+```
+
+```rust
+use rig::{client::ProviderClient, providers::openrouter};
+
+let client = openrouter::Client::from_env();
+let agent = client.agent("openai/gpt-4o").preamble("You are helpful.").build();
+```
+
+**Hyperbolic**, **Galadriel**, and **Mira** follow the same `Client::from_env()` pattern using `HYPERBOLIC_API_KEY`, `GALADRIEL_API_KEY`, and `MIRA_API_KEY` respectively.
+  </Tab>
+</Tabs>
+
+## Companion crates
+
+Some providers ship as separate crates because they have heavier native dependencies that would bloat `rig-core` for everyone.
+
+<CardGroup cols={2}>
+  <Card title="rig-bedrock" icon="aws">
+    Amazon Bedrock support. Add `rig-bedrock` to your `Cargo.toml` and use `rig_bedrock::Client` to access Claude, Titan, Llama, and other Bedrock-hosted models.
+  </Card>
+  <Card title="rig-fastembed" icon="bolt">
+    Fully local embeddings using the FastEmbed library. No network call required. Add `rig-fastembed` to generate embeddings from `BGE`, `MiniLM`, and other ONNX-backed models.
+  </Card>
+  <Card title="rig-vertexai" icon="google">
+    Google Vertex AI. Add `rig-vertexai` to use Vertex-hosted Gemini and PaLM models with service-account authentication instead of the API key flow.
+  </Card>
+  <Card title="rig-gemini-grpc" icon="google">
+    Gemini via gRPC transport. Add `rig-gemini-grpc` for lower-latency Gemini access over a gRPC connection rather than REST.
+  </Card>
+</CardGroup>
+
+## Building a provider-agnostic agent
+
+Because every provider implements the same `CompletionModel` trait, you can write code that accepts any provider without changing your application logic:
+
+```rust
+use rig::{agent::Agent, completion::{CompletionModel, Prompt}};
+
+async fn ask<M: CompletionModel>(agent: &Agent<M>, question: &str) -> anyhow::Result<String> {
+    Ok(agent.prompt(question).await?)
+}
+
+// Works with any provider
+let openai_agent = openai::Client::from_env()
+    .agent(openai::GPT_4O)
+    .build();
+
+let anthropic_agent = anthropic::Client::from_env()
+    .agent(anthropic::CLAUDE_4_SONNET)
+    .build();
+
+ask(&openai_agent, "Hello!").await?;
+ask(&anthropic_agent, "Hello!").await?;
+```

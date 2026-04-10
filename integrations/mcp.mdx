@@ -1,0 +1,205 @@
+---
+title: "Model Context Protocol (MCP) Integration with Rig Agents"
+description: "Connect Rig agents to any MCP server via McpClientHandler to use its tools automatically, with live refresh when the tool list changes."
+---
+
+The Model Context Protocol (MCP) defines a standard wire format that lets AI agents discover and call external tools regardless of which programming language or runtime hosts them. An MCP server advertises a list of callable tools; an MCP client connects, fetches that list, and invokes tools on behalf of an agent.
+
+Rig integrates MCP via the `rmcp` crate. Two types handle everything:
+
+- **`McpTool`** — a thin adapter that wraps a single MCP tool and implements Rig's `ToolDyn` trait, so it can be used anywhere a Rig tool is expected.
+- **`McpClientHandler`** — an MCP client handler that connects to a server, fetches the initial tool list, registers all tools with a `ToolServer`, and automatically re-fetches and re-registers tools whenever the server sends a `notifications/tools/list_changed` notification.
+
+<Note>
+MCP support requires the `rmcp` crate in addition to `rig-core`. Add it to your `Cargo.toml`:
+
+```toml
+[dependencies]
+rig-core = "*"
+rmcp = { version = "*", features = ["client", "transport-streamable-http"] }
+tokio = { version = "1", features = ["full"] }
+```
+</Note>
+
+## Core concepts
+
+### ToolServer and ToolServerHandle
+
+A `ToolServer` is a shared, mutable registry of tools. Calling `.run()` on it returns a `ToolServerHandle` that can be cloned and shared across threads. The handle is what you pass to both `McpClientHandler` (so it can add tools) and to your agent (so it can invoke them).
+
+```rust
+use rig::tool::server::ToolServer;
+
+let tool_server_handle = ToolServer::new().run();
+```
+
+### McpClientHandler
+
+`McpClientHandler` is the bridge between an MCP server and a Rig agent. It:
+
+1. Connects to an MCP server via any `rmcp` transport.
+2. Fetches the full tool list (`list_all_tools`).
+3. Wraps each tool in an `McpTool` and registers it with the `ToolServerHandle`.
+4. Listens for `notifications/tools/list_changed` and repeats steps 2–3 whenever the server's tool list changes.
+
+## Connecting to an MCP server
+
+The example below starts a local HTTP MCP server, connects an `McpClientHandler` to it, then builds an agent that uses the server's tools. This is adapted from the `rmcp.rs` example in `rig-core`:
+
+```rust
+use rig::{
+    client::{CompletionClient, ProviderClient},
+    completion::Prompt,
+    providers::openai,
+    tool::{rmcp::McpClientHandler, server::ToolServer},
+};
+use rmcp::{
+    model::{ClientCapabilities, ClientInfo, Implementation},
+    transport::StreamableHttpClientTransport,
+};
+
+#[tokio::main]
+async fn main() -> anyhow::Result<()> {
+    // 1. Create a shared tool registry
+    let tool_server_handle = ToolServer::new().run();
+
+    // 2. Describe this client to the MCP server
+    let client_info = ClientInfo::new(
+        ClientCapabilities::default(),
+        Implementation::new("my-rig-app", env!("CARGO_PKG_VERSION")),
+    );
+
+    // 3. Create the handler — pass it a clone of the tool server handle
+    let handler = McpClientHandler::new(client_info, tool_server_handle.clone());
+
+    // 4. Connect to the MCP server; initial tools are fetched and registered here
+    let transport = StreamableHttpClientTransport::from_uri("http://localhost:8080");
+    let mcp_service = handler.connect(transport).await?;
+
+    let server_info = mcp_service.peer_info();
+    tracing::info!("Connected to MCP server: {server_info:#?}");
+
+    // 5. Build the agent — pass the same tool server handle
+    let openai_client = openai::Client::from_env();
+    let agent = openai_client
+        .agent(openai::GPT_4O)
+        .preamble("You are a helpful assistant with access to tools from an MCP server.")
+        .tool_server_handle(tool_server_handle)
+        .build();
+
+    // 6. Prompt the agent; it can now call MCP tools
+    let response = agent.prompt("What is 2 + 5?").max_turns(2).await?;
+    println!("Agent: {response}");
+
+    // Keep mcp_service alive for the duration of the program
+    drop(mcp_service);
+    Ok(())
+}
+```
+
+<Warning>
+The `RunningService` returned by `handler.connect()` keeps the MCP connection alive. If you drop it, the connection closes and the agent loses access to the MCP tools.
+</Warning>
+
+## Auto-updating tools
+
+`McpClientHandler` implements the `rmcp::ClientHandler` trait and overrides `on_tool_list_changed`. When the MCP server sends a `notifications/tools/list_changed` notification, the handler:
+
+1. Removes the tools it previously registered from the `ToolServer`.
+2. Re-fetches the full tool list.
+3. Registers the new tools.
+
+This means your agent always has an up-to-date view of the server's tools without any application code changes.
+
+```rust
+// The handler automatically calls on_tool_list_changed when the server
+// updates its tool list. No extra code is needed on the agent side.
+let handler = McpClientHandler::new(client_info, tool_server_handle.clone());
+let mcp_service = handler.connect(transport).await?;
+// From this point, tools are kept in sync automatically.
+```
+
+## Writing an MCP server in Rust
+
+The `rmcp.rs` example in `rig-core` also shows how to write a simple HTTP MCP server using `rmcp`'s `#[tool_router]` and `#[tool_handler]` macros:
+
+```rust
+use rmcp::{
+    RoleServer, ServerHandler,
+    handler::server::{router::tool::ToolRouter, wrapper::Parameters},
+    model::*,
+    schemars,
+    service::RequestContext,
+    tool, tool_handler, tool_router,
+};
+
+#[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
+pub struct AddRequest {
+    pub a: i32,
+    pub b: i32,
+}
+
+#[derive(Clone)]
+pub struct MathServer {
+    tool_router: ToolRouter<MathServer>,
+}
+
+#[tool_router]
+impl MathServer {
+    pub fn new() -> Self {
+        Self { tool_router: Self::tool_router() }
+    }
+
+    #[tool(description = "Calculate the sum of two numbers")]
+    fn sum(
+        &self,
+        Parameters(AddRequest { a, b }): Parameters<AddRequest>,
+    ) -> Result<CallToolResult, ErrorData> {
+        Ok(CallToolResult::success(vec![Content::text((a + b).to_string())]))
+    }
+}
+
+#[tool_handler]
+impl ServerHandler for MathServer {
+    fn get_info(&self) -> ServerInfo {
+        ServerInfo::new(ServerCapabilities::builder().enable_tools().build())
+            .with_protocol_version(ProtocolVersion::LATEST)
+            .with_server_info(Implementation::from_build_env())
+    }
+}
+```
+
+Start the server with any `rmcp` HTTP transport and connect to it using the client code shown above.
+
+## Error handling
+
+`McpClientHandler::connect` returns `Result<RunningService, McpClientError>`. The error enum covers three cases:
+
+| Variant | Cause |
+|---|---|
+| `ConnectionError(String)` | Transport or handshake failure |
+| `ToolFetchError(rmcp::ServiceError)` | Failed to list tools from the server |
+| `ToolServerError(ToolServerError)` | Failed to register a tool with the local `ToolServer` |
+
+Tool invocation errors surface as `ToolError::ToolCallError` in the agent's agentic loop and are reported back to the model as a tool result so it can decide how to proceed.
+
+## Using a different transport
+
+`McpClientHandler::connect` accepts any type implementing `rmcp::transport::IntoTransport`. The `rmcp` crate ships with several transports:
+
+```rust
+// HTTP (Streamable HTTP — recommended for most servers)
+let transport = rmcp::transport::StreamableHttpClientTransport::from_uri("http://localhost:8080");
+
+// Stdio (for servers launched as child processes)
+let transport = rmcp::transport::TokioChildProcess::new(
+    tokio::process::Command::new("my-mcp-server")
+)?;
+
+// In-process duplex channels (for testing)
+let (client_tx, server_rx) = tokio::io::duplex(8192);
+let (server_tx, client_rx) = tokio::io::duplex(8192);
+let transport = (client_rx, client_tx);
+```
+
+All three work identically with `McpClientHandler::connect`.

@@ -1,0 +1,205 @@
+---
+title: "Installing Rig and configuring project dependencies"
+description: "Add rig-core to your Rust project, configure feature flags, set up WASM targets, and provide API keys for OpenAI, Anthropic, Gemini, and other providers."
+keywords: ["installation", "cargo", "feature flags", "wasm", "tokio", "environment variables"]
+---
+
+Rig is distributed as a single crate, `rig-core`, on [crates.io](https://crates.io/crates/rig-core). Vector store integrations and a handful of providers ship as separate companion crates so you only pull in what you need. This page covers everything required to get Rig running: the core crate, feature flags, the async runtime, WASM targets, and provider credentials.
+
+## Adding the core crate
+
+The fastest way to add Rig is with `cargo add`:
+
+```bash
+cargo add rig-core
+```
+
+Or add it manually to your `Cargo.toml`:
+
+```toml
+[dependencies]
+rig-core = "0.34.0"
+```
+
+Rig is async throughout. You need a Tokio runtime to run any async code. Add `tokio` with at minimum the `macros` and `rt-multi-thread` features so that `#[tokio::main]` works:
+
+```bash
+cargo add tokio --features macros,rt-multi-thread
+```
+
+For examples and tests, `full` is the most convenient option:
+
+```bash
+cargo add tokio --features full
+```
+
+## Feature flags
+
+`rig-core` exposes optional features that control which capabilities and dependencies are compiled in. Enable them in your `Cargo.toml` under the `features` key:
+
+```toml
+[dependencies]
+rig-core = { version = "0.34.0", features = ["derive", "pdf"] }
+```
+
+| Feature | Description |
+|---|---|
+| `derive` | Enables the `#[derive(Embed)]` macro and `#[rig::tool]` proc-macro. Required for RAG pipelines that use the `Embed` derive. |
+| `pdf` | Adds PDF loading support via `lopdf`. Required for the `pdf_agent` example and PDF-based loaders. |
+| `epub` | Adds EPUB document loading support. |
+| `audio` | Enables the `audio_generation` module for audio generation models. |
+| `image` | Enables the `image_generation` module for image generation models. |
+| `experimental` | Unlocks experimental APIs including the `evals` module. Not stable. |
+| `rayon` | Enables parallel processing with Rayon for embedding batches. |
+| `wasm` | Enables WebAssembly compatibility. Pulls in `wasm-bindgen-futures` and configures timers for the browser event loop. |
+| `rmcp` | Adds Model Context Protocol (MCP) client support. |
+| `discord-bot` | Enables Discord bot integration via Serenity. |
+| `websocket` | Enables WebSocket transport (used by the OpenAI Realtime API). Native targets only. |
+| `rustls` | Uses `rustls` as the TLS backend for `reqwest` (default). |
+| `native-tls` | Uses the platform's native TLS instead of `rustls`. |
+| `reqwest-middleware` | Enables middleware support for `reqwest`, allowing retry logic and custom interceptors. |
+| `socks` | Enables SOCKS proxy support for `reqwest`. |
+| `all` | Shorthand that enables `derive`, `pdf`, and `rayon`. |
+
+The `default` feature set enables `reqwest` and `rustls`.
+
+<Tip>
+  If you are building a RAG pipeline, enable `derive` to get the `#[derive(Embed)]` macro that marks fields for vector embedding.
+</Tip>
+
+## TLS configuration
+
+Rig uses `reqwest` for HTTP. By default it compiles with `rustls`. If you need the platform's native TLS stack (for example, to use system certificate stores on macOS or Windows), disable the default features and enable `native-tls`:
+
+```toml
+[dependencies]
+rig-core = { version = "0.34.0", default-features = false, features = ["native-tls"] }
+```
+
+## WASM setup
+
+The core library compiles to WebAssembly. To target `wasm32-unknown-unknown`, enable the `wasm` feature and add the target:
+
+```bash
+rustup target add wasm32-unknown-unknown
+```
+
+```toml
+[dependencies]
+rig-core = { version = "0.34.0", features = ["wasm"] }
+```
+
+<Warning>
+  Vector store companion crates and provider-specific crates may not support WASM. Check each companion crate's documentation before targeting WASM.
+</Warning>
+
+Native-only features such as `websocket` (which uses `tokio-tungstenite`) are automatically excluded from WASM builds via target-scoped dependencies. You do not need to disable them manually.
+
+## Vector store companion crates
+
+Vector stores are distributed as separate crates. Add whichever backends you need:
+
+```toml
+[dependencies]
+rig-mongodb  = "*"   # MongoDB
+rig-lancedb  = "*"   # LanceDB
+rig-qdrant   = "*"   # Qdrant
+rig-sqlite   = "*"   # SQLite
+rig-surrealdb = "*"  # SurrealDB
+rig-milvus   = "*"   # Milvus
+rig-scylladb = "*"   # ScyllaDB
+rig-neo4j    = "*"   # Neo4j
+rig-s3vectors = "*"  # AWS S3 Vectors
+rig-helixdb  = "*"   # HelixDB
+```
+
+## Provider companion crates
+
+A few providers also ship as companion crates:
+
+```toml
+[dependencies]
+rig-bedrock    = "*"  # AWS Bedrock
+rig-fastembed  = "*"  # FastEmbed (local embeddings)
+rig-vertexai   = "*"  # Google Vertex AI
+```
+
+All other providers — OpenAI, Anthropic, Gemini, Cohere, Groq, Mistral, Ollama, DeepSeek, xAI, and more — are built into `rig-core` and require no extra crates.
+
+## Environment variables
+
+Rig clients load API keys from environment variables by convention. Each provider's `Client::from_env()` method reads the appropriate variable:
+
+| Provider | Environment variable |
+|---|---|
+| OpenAI | `OPENAI_API_KEY` |
+| Anthropic | `ANTHROPIC_API_KEY` |
+| Gemini | `GEMINI_API_KEY` |
+| Cohere | `COHERE_API_KEY` |
+| Groq | `GROQ_API_KEY` |
+| Mistral | `MISTRAL_API_KEY` |
+| xAI | `XAI_API_KEY` |
+| DeepSeek | `DEEPSEEK_API_KEY` |
+| Perplexity | `PERPLEXITY_API_KEY` |
+| Together | `TOGETHER_API_KEY` |
+| OpenRouter | `OPENROUTER_API_KEY` |
+
+Set the variable for your provider before running your application:
+
+```bash
+export OPENAI_API_KEY=sk-...
+cargo run
+```
+
+For local providers like Ollama no API key is required. The client connects to `http://localhost:11434` by default.
+
+<Note>
+  Never hard-code API keys in source files. Use environment variables, a secrets manager, or a `.env` file that is excluded from version control.
+</Note>
+
+## Verifying your installation
+
+Create a minimal `src/main.rs` to confirm everything is wired up correctly:
+
+```rust
+use anyhow::Result;
+use rig::client::{CompletionClient, ProviderClient};
+use rig::completion::Prompt;
+use rig::providers::openai;
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    let agent = openai::Client::from_env()
+        .agent(openai::GPT_4O)
+        .preamble("You are a helpful assistant.")
+        .build();
+
+    let response = agent.prompt("Say hello!").await?;
+    println!("{response}");
+
+    Ok(())
+}
+```
+
+```bash
+cargo run
+```
+
+If the model responds, your installation is complete.
+
+## Next steps
+
+<CardGroup cols={2}>
+  <Card title="Quickstart" icon="rocket" href="/quickstart">
+    Step-by-step guide to building an agent, adding tools, and wiring up RAG.
+  </Card>
+  <Card title="Providers" icon="plug" href="/integrations/providers">
+    Configuration details for every supported model provider.
+  </Card>
+  <Card title="Vector stores" icon="database" href="/integrations/vector-stores">
+    Connect MongoDB, LanceDB, Qdrant, and other vector backends.
+  </Card>
+  <Card title="Core concepts" icon="book" href="/concepts/agents">
+    Understand how agents, completion models, and vector stores work together.
+  </Card>
+</CardGroup>

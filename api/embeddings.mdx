@@ -1,0 +1,257 @@
+---
+title: "Embeddings API Reference"
+description: "Reference for EmbeddingModel, Embedding, EmbeddingsBuilder, the Embed derive trait, and EmbeddingError in Rig. Covers batch embedding and ndims configuration."
+---
+
+Embeddings are dense vector representations of text used for semantic search, document similarity, and RAG (retrieval-augmented generation). Rig provides a provider-agnostic `EmbeddingModel` trait, a batch-friendly `EmbeddingsBuilder`, and the `Embed` derive-friendly trait for annotating custom types with embeddable fields.
+
+The typical workflow is: define your document type, implement `Embed` on it (or derive it), feed documents into `EmbeddingsBuilder`, call `.build().await`, and load the resulting `(T, OneOrMany<Embedding>)` pairs into a vector store.
+
+```rust
+use rig::{
+    embeddings::EmbeddingsBuilder,
+    providers::openai,
+};
+
+let openai = openai::Client::from_env();
+let model = openai.embedding_model(openai::TEXT_EMBEDDING_ADA_002);
+
+let embeddings = EmbeddingsBuilder::new(model)
+    .documents(vec![
+        "The quick brown fox jumps over the lazy dog".to_string(),
+        "Rust is a systems programming language".to_string(),
+    ])?
+    .build()
+    .await?;
+```
+
+---
+
+## EmbeddingModel trait
+
+```rust
+pub trait EmbeddingModel: WasmCompatSend + WasmCompatSync {
+    const MAX_DOCUMENTS: usize;
+
+    type Client;
+
+    fn make(client: &Self::Client, model: impl Into<String>, dims: Option<usize>) -> Self;
+
+    fn ndims(&self) -> usize;
+
+    fn embed_texts(
+        &self,
+        texts: impl IntoIterator<Item = String> + WasmCompatSend,
+    ) -> impl Future<Output = Result<Vec<Embedding>, EmbeddingError>> + WasmCompatSend;
+
+    fn embed_text(
+        &self,
+        text: &str,
+    ) -> impl Future<Output = Result<Embedding, EmbeddingError>> + WasmCompatSend;
+}
+```
+
+The trait all provider embedding models implement.
+
+<ParamField path="MAX_DOCUMENTS" type="const usize">
+  The maximum number of documents that can be sent in a single API call. `EmbeddingsBuilder` uses this constant to split large document sets into correctly-sized batches automatically.
+</ParamField>
+
+<ParamField path="ndims()" type="fn -> usize">
+  Returns the dimensionality of the embedding vectors produced by this model. For example, `text-embedding-ada-002` returns 1536.
+</ParamField>
+
+<ParamField path="embed_texts(texts)" type="async fn -> Result<Vec<Embedding>, EmbeddingError>">
+  Embeds multiple texts in a single provider request. Returns one `Embedding` per input text, in the same order. Prefer `EmbeddingsBuilder` over calling this directly for large document sets.
+</ParamField>
+
+<ParamField path="embed_text(text)" type="async fn -> Result<Embedding, EmbeddingError>">
+  Convenience wrapper around `embed_texts` for a single document. Uses the default implementation from the trait.
+</ParamField>
+
+---
+
+## Embedding struct
+
+```rust
+#[derive(Clone, Default, Deserialize, Serialize, Debug)]
+pub struct Embedding {
+    pub document: String,
+    pub vec: Vec<f64>,
+}
+```
+
+A single document paired with its embedding vector.
+
+<ParamField path="document" type="String">
+  The original text that was embedded. Stored for debugging and distance calculations; the `InMemoryVectorStore` uses this field when logging ranked results.
+</ParamField>
+
+<ParamField path="vec" type="Vec<f64>">
+  The embedding vector. Its length equals `EmbeddingModel::ndims()` for the model that produced it.
+</ParamField>
+
+<Note>
+`Embedding`'s `PartialEq` implementation compares only `document`, not `vec`. This means two embeddings of the same text from different models are considered equal from Rust's perspective. Compare `vec` directly when you need numerical equality.
+</Note>
+
+---
+
+## EmbeddingsBuilder
+
+```rust
+#[non_exhaustive]
+pub struct EmbeddingsBuilder<M, T>
+where
+    M: EmbeddingModel,
+    T: Embed,
+```
+
+Accumulates documents of a single type `T` and batch-generates embeddings respecting `M::MAX_DOCUMENTS` per request.
+
+### Constructor
+
+```rust
+pub fn new(model: M) -> EmbeddingsBuilder<M, T>
+```
+
+Creates a new builder with the given embedding model.
+
+### Adding documents
+
+<ParamField path=".document(document: T)" type="Result<Self, EmbedError>">
+  Adds a single document. Calls `Embed::embed` internally to extract text strings from the document. Returns `Err` if `embed` fails.
+</ParamField>
+
+<ParamField path=".documents(documents: impl IntoIterator<Item = T>)" type="Result<Self, EmbedError>">
+  Adds multiple documents. Equivalent to calling `.document()` in a loop. Returns the first `EmbedError` encountered.
+</ParamField>
+
+### Building
+
+```rust
+pub async fn build(self) -> Result<Vec<(T, OneOrMany<Embedding>)>, EmbeddingError>
+```
+
+Generates embeddings for all accumulated documents. Requests are batched according to `M::MAX_DOCUMENTS` and up to 1024 requests are parallelized at once.
+
+Returns a `Vec` of `(document, embeddings)` pairs. Each document may have more than one embedding if it implements `Embed` in a way that produces multiple text strings (for example, a struct with several embeddable fields).
+
+<ResponseField name="Ok(Vec<(T, OneOrMany<Embedding>)>)" type="Vec">
+  One tuple per document. `OneOrMany<Embedding>` contains one embedding per text string returned by `T`'s `Embed` implementation.
+</ResponseField>
+
+<ResponseField name="Err(EmbeddingError)" type="EmbeddingError">
+  Returned if any batch request to the provider fails.
+</ResponseField>
+
+```rust
+let embeddings = EmbeddingsBuilder::new(model)
+    .documents(my_docs)?
+    .build()
+    .await?;
+
+for (doc, embeddings) in embeddings {
+    println!("{}: {} embedding(s)", doc.id, embeddings.len());
+}
+```
+
+---
+
+## Embed trait
+
+```rust
+pub trait Embed {
+    fn embed(&self, embedder: &mut TextEmbedder) -> Result<(), EmbedError>;
+}
+```
+
+Marks a type as embeddable. Implement this to specify which text strings from your type should be embedded. Use `embedder.embed(text)` to register each string.
+
+```rust
+use rig::embeddings::embed::TextEmbedder;
+
+struct Article {
+    title: String,
+    body: String,
+}
+
+impl Embed for Article {
+    fn embed(&self, embedder: &mut TextEmbedder) -> Result<(), rig::embeddings::EmbedError> {
+        embedder.embed(self.title.clone());
+        embedder.embed(self.body.clone());
+        Ok(())
+    }
+}
+```
+
+<Tip>
+`String` and `Vec<String>` implement `Embed` out of the box. For simple types, you may not need a custom implementation.
+</Tip>
+
+### TextEmbedder
+
+```rust
+pub struct TextEmbedder { /* private */ }
+```
+
+Passed to `Embed::embed`. Call `embedder.embed(text: String)` for each text string that should receive an embedding vector.
+
+### EmbedError
+
+Returned when `Embed::embed` fails. Typically occurs when a field cannot be serialized to a string.
+
+---
+
+## EmbeddingError
+
+```rust
+pub enum EmbeddingError {
+    HttpError(#[from] http_client::Error),
+    JsonError(#[from] serde_json::Error),
+    UrlError(#[from] url::ParseError),
+    DocumentError(Box<dyn std::error::Error + Send + Sync + 'static>),
+    ResponseError(String),
+    ProviderError(String),
+}
+```
+
+<ResponseField name="HttpError" type="http_client::Error">
+  Network-level failure: connection refused, timeout, TLS error, etc.
+</ResponseField>
+
+<ResponseField name="JsonError" type="serde_json::Error">
+  Serialization or deserialization failure when encoding the request or decoding the response.
+</ResponseField>
+
+<ResponseField name="UrlError" type="url::ParseError">
+  The provider base URL or endpoint path is malformed.
+</ResponseField>
+
+<ResponseField name="DocumentError" type="Box<dyn Error>">
+  Failed to process a document for embedding, for example due to an `EmbedError` from the `Embed` implementation.
+</ResponseField>
+
+<ResponseField name="ResponseError" type="String">
+  The provider returned a response that could not be parsed into the expected format.
+</ResponseField>
+
+<ResponseField name="ProviderError" type="String">
+  The provider returned an explicit error (e.g. quota exceeded, invalid model name).
+</ResponseField>
+
+---
+
+## Getting an embedding model from a client
+
+Provider clients expose embedding models through the `EmbeddingsClient` trait:
+
+```rust
+// Single model — uses provider default dimensions
+let model = client.embedding_model("text-embedding-ada-002");
+
+// Override output dimensions (for models that support it)
+let model = client.embedding_model_with_ndims("text-embedding-3-small", 512);
+```
+
+`embedding_model` is available on any `Client<Ext, H>` where `Ext` declares `type Embeddings = Capable<M>` in its `Capabilities` impl.

@@ -1,0 +1,78 @@
+---
+title: "Rig: Build Modular LLM-Powered Applications in Rust"
+description: "Rig is a Rust library for building scalable, modular LLM-powered applications with 20+ providers, agentic workflows, and unified vector store integrations."
+keywords: ["rust", "llm", "ai", "agents", "openai", "rag", "embeddings"]
+---
+
+Rig is a Rust library for building scalable, modular, and ergonomic LLM-powered applications. It gives you a single, unified API surface for completion models, embedding models, agents, tools, and vector stores — so you can focus on your application logic rather than provider-specific boilerplate.
+
+## What is Rig?
+
+Rig provides high-level abstractions that sit on top of LLM providers like OpenAI, Anthropic, and Gemini. Instead of writing provider-specific HTTP clients and response parsers for each vendor you integrate, you write once against Rig's trait-based interfaces and swap providers freely. The same agent code that runs against GPT-4o today can be pointed at Gemini or a local Ollama model without changing your business logic.
+
+Rig handles the full lifecycle of LLM interaction: single-turn prompts, multi-turn conversations, streaming responses, tool calling, structured extraction, and retrieval-augmented generation. It also compiles to WebAssembly, so the same library works in servers, CLIs, and browser environments.
+
+## Key features
+
+<CardGroup cols={2}>
+  <Card title="Agentic workflows" icon="robot">
+    Build agents with multi-turn conversations, tool calling, streaming, and prompt hooks for lifecycle control.
+  </Card>
+  <Card title="20+ model providers" icon="plug">
+    OpenAI, Anthropic, Gemini, Cohere, Groq, Mistral, Ollama, DeepSeek, xAI, and more — all under one API.
+  </Card>
+  <Card title="10+ vector store integrations" icon="database">
+    MongoDB, LanceDB, Qdrant, SQLite, SurrealDB, Milvus, ScyllaDB, and more as companion crates.
+  </Card>
+  <Card title="RAG pipelines" icon="magnifying-glass">
+    Build retrieval-augmented generation systems with the built-in in-memory store or any supported backend.
+  </Card>
+  <Card title="Structured extraction" icon="brackets-curly">
+    Extract typed Rust structs from model responses using the `Extractor` type and schemars-derived schemas.
+  </Card>
+  <Card title="OpenTelemetry support" icon="chart-line">
+    Full GenAI semantic convention compatibility for tracing, metrics, and observability in production.
+  </Card>
+  <Card title="WASM compatible" icon="globe">
+    The core library compiles to WebAssembly for browser, edge, and embedded deployments.
+  </Card>
+  <Card title="Minimal boilerplate" icon="code">
+    Ergonomic builder APIs let you configure and launch agents with just a few lines of Rust.
+  </Card>
+</CardGroup>
+
+## Who is using Rig?
+
+Rig is used in production across a wide range of projects and organizations:
+
+- **[St. Jude Children's Research Hospital](https://www.stjude.org/)** — powers a chatbot inside [`proteinpaint`](https://github.com/stjude/proteinpaint), a genomics visualization tool.
+- **[Coral Protocol](https://www.coralprotocol.org/)** — used extensively internally and as the foundation of the [Coral Rust SDK](https://github.com/Coral-Protocol/coral-rs).
+- **[Neon](https://neon.com)** — powers the [app.build](https://github.com/neondatabase/appdotbuild-agent) V2 agent reboot written in Rust.
+- **[Dria](https://dria.co/)** — a decentralized AI network using Rig in their [compute node](https://github.com/firstbatchxyz/dkn-compute-node).
+- **[Nethermind](https://www.nethermind.io/)** — integrated into the [Neural Interconnected Nodes Engine](https://github.com/NethermindEth/nine) framework.
+- **[Listen](https://github.com/piotrostr/listen)** — an AI portfolio management framework that powers the [Listen app](https://app.listen-rs.com/).
+- **[Cairnify](https://cairnify.com/)** — provides the agentic foundation for AI-powered intelligent document search.
+- **[Ryzome](https://ryzome.ai)** — a visual AI workspace for orchestrating interconnected AI agents and knowledge canvases.
+
+For the full list, see the [ECOSYSTEM.md](https://github.com/0xPlaygrounds/rig/tree/main/ECOSYSTEM.md) file in the Rig repository.
+
+<Warning>
+  Rig is under active development and releases may include breaking changes. Migration guidance is published alongside breaking releases.
+</Warning>
+
+## Next steps
+
+<CardGroup cols={2}>
+  <Card title="Quickstart" icon="rocket" href="/quickstart">
+    Build your first Rig agent in under five minutes with a complete, working example.
+  </Card>
+  <Card title="Installation" icon="download" href="/installation">
+    Add Rig to your project, configure feature flags, and set up provider credentials.
+  </Card>
+  <Card title="Core concepts" icon="book" href="/concepts/agents">
+    Learn how agents, completion models, tools, and vector stores fit together.
+  </Card>
+  <Card title="Guides" icon="map" href="/guides/rag">
+    Practical walkthroughs for RAG, streaming, structured extraction, and more.
+  </Card>
+</CardGroup>

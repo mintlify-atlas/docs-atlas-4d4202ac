@@ -1,0 +1,190 @@
+---
+title: "Gemini Provider API Reference"
+description: "Complete API reference for the Google Gemini provider in Rig: client setup, GenerateContent and Interactions APIs, model constants, and embedding models."
+---
+
+The Gemini provider integrates Rig with Google's Gemini models. It exposes two distinct client surfaces: the **GenerateContent API** (default, `Client`) and the **Interactions API** (`InteractionsClient`). Both share the same embedding and transcription capabilities.
+
+Unlike most providers, the Gemini API passes the API key as a query parameter (`?key=...`) rather than a request header.
+
+## Client setup
+
+### Environment variable
+
+```bash
+export GEMINI_API_KEY="AI..."
+```
+
+### Construction
+
+<Tabs>
+  <Tab title="From environment">
+    ```rust
+    use rig::providers::gemini;
+    use rig::client::ProviderClient;
+
+    // Reads GEMINI_API_KEY. Panics if absent.
+    let client = gemini::Client::from_env();
+    ```
+  </Tab>
+  <Tab title="From API key">
+    ```rust
+    use rig::providers::gemini;
+
+    let client = gemini::Client::new("AI...")
+        .expect("client build failed");
+    ```
+  </Tab>
+  <Tab title="Builder pattern">
+    ```rust
+    use rig::providers::gemini;
+
+    let client = gemini::Client::builder()
+        .api_key("AI...")
+        .build()
+        .expect("client build failed");
+    ```
+  </Tab>
+  <Tab title="Interactions API">
+    ```rust
+    use rig::providers::gemini;
+    use rig::client::ProviderClient;
+
+    // Direct construction
+    let interactions = gemini::InteractionsClient::from_env();
+
+    // Or convert from an existing GenerateContent client
+    let generate_content = gemini::Client::from_env();
+    let interactions = generate_content.interactions_api();
+    ```
+  </Tab>
+</Tabs>
+
+### Type aliases
+
+```rust
+/// GenerateContent API client (default)
+pub type Client<H = reqwest::Client>             = client::Client<GeminiExt, H>;
+pub type ClientBuilder<H = reqwest::Client>      =
+    client::ClientBuilder<GeminiBuilder, GeminiApiKey, H>;
+
+/// Interactions API client
+pub type InteractionsClient<H = reqwest::Client> = client::Client<GeminiInteractionsExt, H>;
+```
+
+**Base URL:** `https://generativelanguage.googleapis.com`
+
+---
+
+## Completion models
+
+```rust
+use rig::providers::gemini;
+use rig::client::{ProviderClient, CompletionClient};
+
+let client = gemini::Client::from_env();
+let model  = client.completion_model(gemini::GEMINI_2_5_FLASH);
+```
+
+### Agent builder
+
+```rust
+use rig::providers::gemini;
+use rig::client::{ProviderClient, CompletionClient};
+
+let agent = gemini::Client::from_env()
+    .agent(gemini::GEMINI_2_5_PRO_PREVIEW_06_05)
+    .preamble("You are a research assistant.")
+    .temperature(0.4)
+    .build();
+```
+
+---
+
+## Embedding models
+
+```rust
+use rig::providers::gemini;
+use rig::client::{ProviderClient, EmbeddingClient};
+
+let client = gemini::Client::from_env();
+
+// Default dimensions are inferred automatically
+let model = client.embedding_model(gemini::EMBEDDING_001);
+
+// Override dimensionality
+let model = client.embedding_model_with_ndims(gemini::EMBEDDING_001, 512);
+```
+
+<ParamField body="model" type="&str" required>
+  Embedding model identifier. Use one of the constants below.
+</ParamField>
+
+<ParamField body="ndims" type="usize">
+  Override the output dimensionality. Maps to `output_dimensionality` in the Gemini batch embed request. Defaults to the model's native size.
+</ParamField>
+
+**Batch limit:** `MAX_DOCUMENTS = 1024`
+
+---
+
+## Model constants
+
+### Completion models
+
+| Constant | API string | Notes |
+|---|---|---|
+| `GEMINI_3_1_FLASH_LITE_PREVIEW` | `"gemini-3.1-flash-lite-preview"` | Lightweight preview |
+| `GEMINI_3_FLASH_PREVIEW` | `"gemini-3-flash-preview"` | Preview |
+| `GEMINI_2_5_PRO_PREVIEW_06_05` | `"gemini-2.5-pro-preview-06-05"` | Latest 2.5 Pro |
+| `GEMINI_2_5_PRO_PREVIEW_05_06` | `"gemini-2.5-pro-preview-05-06"` | |
+| `GEMINI_2_5_PRO_PREVIEW_03_25` | `"gemini-2.5-pro-preview-03-25"` | |
+| `GEMINI_2_5_FLASH_PREVIEW_04_17` | `"gemini-2.5-flash-preview-04-17"` | |
+| `GEMINI_2_5_PRO_EXP_03_25` | `"gemini-2.5-pro-exp-03-25"` | Experimental |
+| `GEMINI_2_5_FLASH` | `"gemini-2.5-flash"` | Stable |
+| `GEMINI_2_0_FLASH` | `"gemini-2.0-flash"` | Stable |
+| `GEMINI_2_0_FLASH_LITE` | `"gemini-2.0-flash-lite"` | Cost-efficient |
+
+### Embedding models
+
+| Constant | API string | Default dimensions |
+|---|---|---|
+| `EMBEDDING_001` | `"gemini-embedding-001"` | 3072 |
+| `EMBEDDING_004` | `"text-embedding-004"` | 768 |
+
+<Note>
+Unknown embedding models fall back to 768 dimensions.
+</Note>
+
+---
+
+## GenerateContent vs Interactions API
+
+| Feature | `Client` (GenerateContent) | `InteractionsClient` |
+|---|---|---|
+| Endpoint | `/v1beta/models/{model}:generateContent` | Interactions API |
+| API key transport | Query parameter `?key=...` | `x-goog-api-key` header |
+| SSE streaming | `?alt=sse&key=...` | `?alt=sse` |
+| Tool calling | Yes | Yes |
+| Embeddings | Yes | Yes |
+
+Switch between the two at runtime:
+
+```rust
+let generate = gemini::Client::from_env();
+let interact  = generate.interactions_api();
+let generate2 = interact.generate_content_api();
+```
+
+---
+
+## Capabilities
+
+| Capability | Supported |
+|---|---|
+| Completion / chat | Yes |
+| Streaming | Yes |
+| Embeddings | Yes |
+| Transcription | Yes |
+| Image generation | No |
+| Audio generation | No |

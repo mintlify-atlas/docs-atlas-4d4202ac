@@ -1,0 +1,293 @@
+---
+title: "Tool API Reference"
+description: "Reference for the Tool trait, ToolDefinition, ToolSet, and ToolEmbedding in Rig. Covers the #[rig::tool] macro, argument serialization, and tool dispatch."
+---
+
+Tools give LLM agents the ability to execute code in response to model-generated tool calls. In Rig, a tool is any type that implements the `Tool` trait. Tools are registered on an `AgentBuilder` with `.tool()` or `.tools()` and are automatically dispatched during the agentic loop.
+
+Rig handles the complete lifecycle: generating the `ToolDefinition` schema sent to the provider, deserializing the model's JSON arguments, calling the tool implementation, and feeding the result back into the conversation as a `Message::User` with `ToolResult` content.
+
+```rust
+use rig::{completion::ToolDefinition, tool::Tool};
+use serde::{Deserialize, Serialize};
+
+#[derive(Deserialize)]
+struct SearchArgs {
+    query: String,
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("Search failed")]
+struct SearchError;
+
+#[derive(Serialize, Deserialize)]
+struct WebSearch;
+
+impl Tool for WebSearch {
+    const NAME: &'static str = "web_search";
+
+    type Error = SearchError;
+    type Args = SearchArgs;
+    type Output = String;
+
+    async fn definition(&self, _prompt: String) -> ToolDefinition {
+        ToolDefinition {
+            name: Self::NAME.to_string(),
+            description: "Search the web for a query".to_string(),
+            parameters: serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "query": {
+                        "type": "string",
+                        "description": "The search query"
+                    }
+                },
+                "required": ["query"]
+            }),
+        }
+    }
+
+    async fn call(&self, args: Self::Args) -> Result<Self::Output, Self::Error> {
+        // ... perform search ...
+        Ok(format!("Results for: {}", args.query))
+    }
+}
+```
+
+---
+
+## Tool trait
+
+```rust
+pub trait Tool: Sized + WasmCompatSend + WasmCompatSync {
+    const NAME: &'static str;
+
+    type Error: std::error::Error + WasmCompatSend + WasmCompatSync + 'static;
+    type Args: for<'a> Deserialize<'a> + WasmCompatSend + WasmCompatSync;
+    type Output: Serialize;
+
+    fn name(&self) -> String {
+        Self::NAME.to_string()
+    }
+
+    fn definition(
+        &self,
+        prompt: String,
+    ) -> impl Future<Output = ToolDefinition> + WasmCompatSend + WasmCompatSync;
+
+    fn call(
+        &self,
+        args: Self::Args,
+    ) -> impl Future<Output = Result<Self::Output, Self::Error>> + WasmCompatSend;
+}
+```
+
+<ParamField path="NAME" type="const &'static str">
+  The tool's unique name. This is the string the model uses to invoke the tool and the default return value of `name()`. Must be unique within any `ToolSet` or agent.
+</ParamField>
+
+<ParamField path="type Error" type="associated type">
+  The error type returned by `call`. Must implement `std::error::Error + WasmCompatSend + WasmCompatSync + 'static` so it can be boxed and propagated.
+</ParamField>
+
+<ParamField path="type Args" type="associated type">
+  The argument type. Must implement `Deserialize` because Rig deserializes the model's JSON argument string into this type before calling `call`. Typically a struct with `#[derive(Deserialize)]`.
+</ParamField>
+
+<ParamField path="type Output" type="associated type">
+  The return type. Must implement `Serialize`. String outputs are returned verbatim; other types are JSON-serialized and returned as strings in the tool result message.
+</ParamField>
+
+<ParamField path="name()" type="fn -> String">
+  Returns the runtime tool name. Defaults to `Self::NAME`. Override this if you need instance-level naming (for example, an agent used as a tool uses its configured `name` field).
+</ParamField>
+
+<ParamField path="definition(prompt)" type="async fn -> ToolDefinition">
+  Returns the tool's `ToolDefinition`. The `prompt` argument is the current user prompt, allowing the definition to be dynamically tailored to the use case (e.g., for dynamic RAG tool descriptions).
+</ParamField>
+
+<ParamField path="call(args)" type="async fn -> Result<Self::Output, Self::Error>">
+  Executes the tool with the deserialized argument struct. Return `Err` to signal a tool failure; Rig will convert the error to a string and feed it back to the model as the tool result.
+</ParamField>
+
+---
+
+## ToolDefinition
+
+```rust
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+pub struct ToolDefinition {
+    pub name: String,
+    pub description: String,
+    pub parameters: serde_json::Value,
+}
+```
+
+The schema forwarded to the LLM provider describing one callable tool.
+
+<ParamField path="name" type="String">
+  Unique tool identifier matching `Tool::NAME`.
+</ParamField>
+
+<ParamField path="description" type="String">
+  Natural-language description the model uses to decide when and how to call the tool. Write clear, specific descriptions to improve call accuracy.
+</ParamField>
+
+<ParamField path="parameters" type="serde_json::Value">
+  A JSON Schema `object` describing the argument type. Generate this automatically:
+
+  ```rust
+  use schemars::schema_for;
+  use serde_json;
+
+  let params = serde_json::to_value(schema_for!(MyArgs))
+      .expect("schema serialization should not fail");
+  ```
+</ParamField>
+
+---
+
+## ToolSet
+
+```rust
+#[derive(Default)]
+pub struct ToolSet {
+    pub(crate) tools: HashMap<String, ToolType>,
+}
+```
+
+A named collection of tools. Used internally by `AgentBuilder` and `ToolServer`, and also useful for building dynamic tool registries.
+
+### Construction
+
+```rust
+// From a Vec of concrete types
+let toolset = ToolSet::from_tools(vec![MyTool, OtherTool]);
+
+// From boxed trait objects (runtime-dynamic)
+let toolset = ToolSet::from_tools_boxed(boxed_tools);
+
+// Incremental builder
+let toolset = ToolSet::builder()
+    .static_tool(MyTool)
+    .dynamic_tool(my_embedding_tool)
+    .build();
+```
+
+### Methods
+
+<ParamField path="add_tool(tool: impl ToolDyn + 'static)" type="fn">
+  Inserts a tool by name. Replaces any existing tool with the same name.
+</ParamField>
+
+<ParamField path="add_tool_boxed(tool: Box<dyn ToolDyn>)" type="fn">
+  Inserts a boxed tool. Useful when working with trait objects from heterogeneous collections.
+</ParamField>
+
+<ParamField path="add_tools(toolset: ToolSet)" type="fn">
+  Merges another `ToolSet` into this one. Duplicate names are overwritten.
+</ParamField>
+
+<ParamField path="delete_tool(tool_name: &str)" type="fn">
+  Removes a tool by name. No-op if the name does not exist.
+</ParamField>
+
+<ParamField path="contains(toolname: &str)" type="fn -> bool">
+  Returns `true` if a tool with the given name is registered.
+</ParamField>
+
+<ParamField path="call(toolname: &str, args: String)" type="async fn -> Result<String, ToolSetError>">
+  Dispatches a tool call. `args` must be a JSON string that deserializes into the tool's `Args` type. Returns the serialized output string or a `ToolSetError`.
+</ParamField>
+
+<ParamField path="get_tool_definitions()" type="async fn -> Result<Vec<ToolDefinition>, ToolSetError>">
+  Collects the `ToolDefinition` for every registered tool.
+</ParamField>
+
+---
+
+## ToolEmbedding trait
+
+```rust
+pub trait ToolEmbedding: Tool {
+    type InitError: std::error::Error + WasmCompatSend + WasmCompatSync + 'static;
+    type Context: for<'a> Deserialize<'a> + Serialize;
+    type State: WasmCompatSend;
+
+    fn embedding_docs(&self) -> Vec<String>;
+    fn context(&self) -> Self::Context;
+    fn init(state: Self::State, context: Self::Context) -> Result<Self, Self::InitError>;
+}
+```
+
+Extends `Tool` for tools that can be stored in a vector store and retrieved via RAG. Implement this when your agent uses `.dynamic_tools()` instead of static tool registration.
+
+<ParamField path="type Context" type="associated type">
+  Serializable data persisted alongside the tool's embedding in the vector store. Typically contains the tool's static configuration such as endpoint URLs or capability descriptions.
+</ParamField>
+
+<ParamField path="type State" type="associated type">
+  Runtime data passed to `init` when the tool is reconstructed from the vector store (for example, API clients or secrets that should not be persisted).
+</ParamField>
+
+<ParamField path="embedding_docs()" type="fn -> Vec<String>">
+  Returns the text strings that will be embedded to represent this tool in the vector store. Return multiple strings to make the tool retrievable from multiple semantic angles.
+</ParamField>
+
+<ParamField path="context()" type="fn -> Self::Context">
+  Returns the serializable context stored alongside the embedding.
+</ParamField>
+
+<ParamField path="init(state, context)" type="fn -> Result<Self, Self::InitError>">
+  Reconstructs the tool from its persisted `Context` and runtime `State`.
+</ParamField>
+
+---
+
+## Argument serialization
+
+When the model returns a tool call, Rig:
+
+1. Extracts `ToolCall.function.arguments` (a `serde_json::Value`).
+2. Calls `serde_json::from_str::<Args>(&args_string)` to deserialize into the tool's `Args` type.
+3. Passes the deserialized value to `Tool::call`.
+
+For the output:
+
+1. `Tool::call` returns `Result<Self::Output, Self::Error>`.
+2. On success, `serde_json::to_value(output)` is called.
+3. If the value is a `serde_json::Value::String`, it is used verbatim — string outputs are **not** double-encoded.
+4. Otherwise the value is serialized with `to_string()` and returned as the tool result message content.
+
+<Warning>
+If your `Args` type has required fields, the model may occasionally omit them. Set `retries` on your `Extractor` or add validation in `call` to handle malformed arguments gracefully.
+</Warning>
+
+---
+
+## ToolSetError
+
+```rust
+pub enum ToolSetError {
+    ToolCallError(#[from] ToolError),
+    ToolNotFoundError(String),
+    JsonError(#[from] serde_json::Error),
+    Interrupted,
+}
+```
+
+<ResponseField name="ToolCallError" type="ToolError">
+  The tool's `call` method returned an error.
+</ResponseField>
+
+<ResponseField name="ToolNotFoundError" type="String">
+  The model requested a tool by a name not present in the `ToolSet`. Contains the requested name.
+</ResponseField>
+
+<ResponseField name="JsonError" type="serde_json::Error">
+  Argument deserialization failed; the model produced invalid JSON or JSON that does not match `Args`.
+</ResponseField>
+
+<ResponseField name="Interrupted" type="(unit)">
+  The tool call was interrupted by a prompt hook returning `ToolCallHookAction::Terminate`.
+</ResponseField>

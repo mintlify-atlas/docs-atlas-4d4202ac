@@ -1,0 +1,221 @@
+---
+title: "Agents in Rig: Build Agentic LLM-Powered Workflows"
+description: "Learn how Rig's Agent struct combines a model, preamble, context documents, and tools into a single configurable unit for agentic workflows."
+keywords: ["agent", "llm", "preamble", "context", "tools", "rag", "multi-turn", "chat", "prompt"]
+---
+
+The `Agent` struct is the central building block for LLM-powered applications in Rig. It bundles a completion model together with a system prompt (preamble), static context documents, and an optional set of tools into a single value you can prompt, chat with, or use inside a pipeline. Because `Agent` implements the `Prompt`, `Chat`, and `Completion` traits, it slots into any abstraction that accepts those interfaces.
+
+## What an agent contains
+
+Every agent carries four pieces of configuration:
+
+| Field | Purpose |
+|---|---|
+| **Model** | The `CompletionModel` implementation (e.g. OpenAI GPT-4o, Cohere Command-R) |
+| **Preamble** | The system prompt injected at the start of every request |
+| **Context documents** | Text snippets always sent alongside the prompt |
+| **Tools** | Callable functions the model may invoke before responding |
+
+Both context documents and tools can be **static** (fixed at build time) or **dynamic** (retrieved from a vector store at prompt time using RAG).
+
+## Building an agent
+
+Use the `AgentBuilder` returned by any provider client's `.agent()` method. The builder uses a fluent API — chain methods and call `.build()` at the end.
+
+```rust
+use rig::client::{CompletionClient, ProviderClient};
+use rig::completion::Prompt;
+use rig::providers::openai;
+
+#[tokio::main]
+async fn main() -> Result<(), anyhow::Error> {
+    let agent = openai::Client::from_env()
+        .agent(openai::GPT_4O)
+        .preamble("You are a comedian here to entertain the user using humour and jokes.")
+        .build();
+
+    let response = agent.prompt("Entertain me!").await?;
+    println!("{response}");
+    Ok(())
+}
+```
+
+The full set of builder methods covers all common configuration needs:
+
+```rust
+let agent = openai::Client::from_env()
+    .agent(openai::GPT_4O)
+    .preamble("System prompt")
+    .context("Always-available context document")
+    .tool(my_tool)
+    .temperature(0.8)
+    .max_tokens(1024)
+    .additional_params(serde_json::json!({"foo": "bar"}))
+    .build();
+```
+
+<Note>
+Calling `.tool()` transitions the builder into the `WithBuilderTools` typestate. Once in that state you can keep adding tools, but you cannot also call `.tool_server_handle()`. This is enforced at compile time — the two approaches are mutually exclusive.
+</Note>
+
+### Builder reference
+
+| Method | Type | Description |
+|---|---|---|
+| `.preamble(str)` | `&str` | Set the system prompt |
+| `.context(str)` | `&str` | Add a static context document |
+| `.tool(t)` | `impl Tool` | Add a static tool |
+| `.tools(vec)` | `Vec<Box<dyn ToolDyn>>` | Add multiple tools at once |
+| `.dynamic_context(n, index)` | `usize, VectorStoreIndex` | RAG context: sample `n` docs per prompt |
+| `.dynamic_tools(n, index, toolset)` | `usize, VectorStoreIndex, ToolSet` | RAG tools: sample `n` tools per prompt |
+| `.temperature(f)` | `f64` | Sampling temperature |
+| `.max_tokens(n)` | `u64` | Maximum response tokens |
+| `.tool_choice(c)` | `ToolChoice` | Force or suppress tool use |
+| `.default_max_turns(n)` | `usize` | Multi-turn agentic loop depth |
+| `.output_schema::<T>()` | `T: JsonSchema` | Constrain response to a JSON schema |
+| `.hook(h)` | `impl PromptHook<M>` | Attach a lifecycle hook |
+
+## Static context documents
+
+Static context lets you inject known facts or reference material that should always be available to the model. The `agent_with_context.rs` example shows loading a small set of definitions:
+
+```rust
+use rig::agent::AgentBuilder;
+use rig::client::{CompletionClient, ProviderClient};
+use rig::completion::Prompt;
+use rig::providers::cohere::{self, COMMAND_R};
+
+const CONTEXT_DOCS: [&str; 3] = [
+    "Definition of a *flurbo*: A flurbo is a green alien that lives on cold planets.",
+    "Definition of a *glarb-glarb*: A glarb-glarb is an ancient tool used by the ancestors of the inhabitants of planet Jiro to farm the land.",
+    "Definition of a *linglingdong*: A term used by inhabitants of the far side of the moon to describe humans.",
+];
+
+#[tokio::main]
+async fn main() -> Result<(), anyhow::Error> {
+    let client = cohere::Client::from_env();
+    let model = client.completion_model(COMMAND_R);
+
+    let agent = CONTEXT_DOCS
+        .iter()
+        .copied()
+        .fold(AgentBuilder::new(model), |builder, doc| {
+            builder.context(doc)
+        })
+        .build();
+
+    let response = agent.prompt("What does \"glarb-glarb\" mean?").await?;
+    println!("{response}");
+    Ok(())
+}
+```
+
+## Dynamic context (RAG)
+
+When your knowledge base is too large to pass in every request, attach a vector store index with `.dynamic_context(n, index)`. Rig embeds the incoming prompt and retrieves the `n` most relevant documents before each call.
+
+```rust
+use rig::client::{CompletionClient, ProviderClient};
+use rig::completion::Prompt;
+use rig::embeddings::EmbeddingsBuilder;
+use rig::providers::openai;
+use rig::vector_store::in_memory_store::InMemoryVectorStore;
+
+#[tokio::main]
+async fn main() -> Result<(), anyhow::Error> {
+    let openai = openai::Client::from_env();
+    let embedding_model = openai.embedding_model(openai::TEXT_EMBEDDING_ADA_002);
+
+    let embeddings = EmbeddingsBuilder::new(embedding_model.clone())
+        .document("Definition of a *flurbo*: A flurbo is a green alien.")?
+        .document("Definition of a *glarb-glarb*: An ancient farming tool.")?
+        .build()
+        .await?;
+
+    let vector_store = InMemoryVectorStore::from_documents(embeddings);
+    let index = vector_store.index(embedding_model);
+
+    let agent = openai
+        .agent(openai::GPT_4O)
+        .preamble("You are a dictionary assistant.")
+        .dynamic_context(1, index)   // fetch 1 doc per prompt
+        .build();
+
+    let response = agent.prompt("What does \"glarb-glarb\" mean?").await?;
+    println!("{response}");
+    Ok(())
+}
+```
+
+<Tip>
+Use `.dynamic_context()` when your context corpus is large or changes over time. For a handful of fixed facts, `.context()` is simpler and faster.
+</Tip>
+
+## Sending prompts
+
+`Agent` implements three complementary traits for interacting with the model:
+
+<CardGroup cols={3}>
+  <Card title="Prompt" icon="message">
+    Single-shot: send a string, get a string back. The simplest interface.
+  </Card>
+  <Card title="Chat" icon="comments">
+    Multi-turn: pass a prompt plus a `Vec<Message>` history, get a string back.
+  </Card>
+  <Card title="Completion" icon="sliders">
+    Low-level: returns a `CompletionRequestBuilder` you can modify before sending.
+  </Card>
+</CardGroup>
+
+```rust
+// Simplest: one-shot prompt
+let reply = agent.prompt("Hello!").await?;
+
+// Multi-turn: pass prior messages as history
+let reply = agent.chat("Hello again!", chat_history).await?;
+
+// Low-level: customise the request before sending
+let reply = agent
+    .completion("Hello!", chat_history)
+    .await?
+    .temperature(0.9)   // override the agent's temperature for this call
+    .send()
+    .await?;
+```
+
+### Multi-turn conversations
+
+When your agent has tools, Rig automatically runs an agentic loop: the model calls tools, Rig executes them, and the results are fed back until the model produces a final text response. Control the maximum loop depth with `.default_max_turns()` on the builder, or with `.multi_turn(n)` on the prompt request.
+
+## Typed output
+
+`Agent` also implements `TypedPrompt`, which constrains the model's response to a JSON schema derived from a Rust type and deserializes it automatically:
+
+```rust
+use schemars::JsonSchema;
+use serde::Deserialize;
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct Sentiment {
+    score: f64,
+    label: String,
+}
+
+let sentiment: Sentiment = agent
+    .prompt_typed("Analyze: I love Rust!")
+    .await?;
+```
+
+## Using `AgentBuilder` directly
+
+When you want to create an agent from a raw `CompletionModel` rather than a provider client, construct the builder yourself:
+
+```rust
+use rig::agent::AgentBuilder;
+
+let model = cohere::Client::from_env().completion_model(COMMAND_R);
+let agent = AgentBuilder::new(model)
+    .preamble("Answer concisely.")
+    .build();
+```

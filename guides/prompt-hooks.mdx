@@ -1,0 +1,217 @@
+---
+title: "Prompt Hooks: Observe and Control Agent Execution"
+description: "Implement the PromptHook trait to log, audit, modify, or terminate Rig agent execution at each stage of the prompt-response-tool lifecycle."
+---
+
+Prompt hooks give you fine-grained visibility and control over an agent's execution loop without modifying the agent itself. You implement the `PromptHook<M>` trait, attach the hook to a specific request with `.with_hook()`, and Rig calls your methods at each lifecycle stage.
+
+## The `PromptHook` trait
+
+`PromptHook<M>` is a per-request observer. All methods have default no-op implementations, so you only implement the callbacks you care about.
+
+```rust
+pub trait PromptHook<M>: Clone + WasmCompatSend + WasmCompatSync
+where
+    M: CompletionModel,
+{
+    async fn on_completion_call(&self, prompt: &Message, history: &[Message]) -> HookAction;
+    async fn on_completion_response(&self, prompt: &Message, response: &CompletionResponse<M::Response>) -> HookAction;
+    async fn on_tool_call(&self, tool_name: &str, tool_call_id: Option<String>, internal_call_id: &str, args: &str) -> ToolCallHookAction;
+    async fn on_tool_result(&self, tool_name: &str, tool_call_id: Option<String>, internal_call_id: &str, args: &str, result: &str) -> HookAction;
+    async fn on_text_delta(&self, text_delta: &str, aggregated_text: &str) -> HookAction;
+    async fn on_tool_call_delta(&self, tool_call_id: &str, internal_call_id: &str, tool_name: Option<&str>, tool_call_delta: &str) -> HookAction;
+}
+```
+
+<Note>
+  The hook must implement `Clone` because Rig clones it for each turn of a multi-turn conversation. Keep the struct lightweight — large buffers or expensive resources should be wrapped in `Arc`.
+</Note>
+
+## Hook callbacks
+
+<CardGroup cols={2}>
+  <Card title="on_completion_call" icon="arrow-right">
+    Called before the prompt is sent to the model. Receives the current prompt message and accumulated history. Return `HookAction::Terminate` to cancel the request.
+  </Card>
+  <Card title="on_completion_response" icon="arrow-left">
+    Called after the model returns a response. Receives the prompt and the full `CompletionResponse`. Return `HookAction::Terminate` to stop after this turn.
+  </Card>
+  <Card title="on_tool_call" icon="wrench">
+    Called before a tool is invoked. Returns `ToolCallHookAction` — continue, skip the call, or terminate the loop.
+  </Card>
+  <Card title="on_tool_result" icon="check">
+    Called after a tool returns its result. Useful for logging, auditing, or rate limiting tool side-effects.
+  </Card>
+</CardGroup>
+
+Streaming-only callbacks:
+
+- **`on_text_delta`** — invoked on each text token during a streaming response.
+- **`on_tool_call_delta`** — invoked on each tool argument fragment during streaming.
+
+## Control flow with `HookAction`
+
+Most callbacks return `HookAction`, which has two variants:
+
+```rust
+// Allow execution to continue normally
+HookAction::Continue        // or HookAction::cont()
+
+// Stop the agent loop and surface an error
+HookAction::Terminate { reason: String }   // or HookAction::terminate("reason")
+```
+
+`on_tool_call` returns `ToolCallHookAction`, which has three variants:
+
+```rust
+// Allow tool execution to proceed
+ToolCallHookAction::Continue             // or .cont()
+
+// Skip this tool call; `reason` is returned to the model as the tool result
+ToolCallHookAction::Skip { reason }      // or .skip("reason")
+
+// Terminate the entire agent loop
+ToolCallHookAction::Terminate { reason } // or .terminate("reason")
+```
+
+Use `Skip` when you want to veto a specific tool call — for example, to enforce an allow-list of permitted tool names — while allowing the model to continue reasoning with the rejection message as feedback.
+
+## Implementing a logging hook
+
+```rust
+use rig::agent::{HookAction, PromptHook};
+use rig::completion::{CompletionModel, CompletionResponse, Message};
+use rig::message::UserContent;
+
+#[derive(Clone)]
+struct LoggingHook<'a> {
+    session_id: &'a str,
+}
+
+impl<'a, M> PromptHook<M> for LoggingHook<'a>
+where
+    M: CompletionModel,
+{
+    async fn on_completion_call(&self, prompt: &Message, _history: &[Message]) -> HookAction {
+        if let Message::User { content } = prompt {
+            let text = content
+                .iter()
+                .filter_map(|c| match c {
+                    UserContent::Text(t) => Some(t.text.clone()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
+
+            if !text.is_empty() {
+                println!("[{}] sending prompt: {}", self.session_id, text);
+            }
+        }
+        HookAction::cont()
+    }
+
+    async fn on_completion_response(
+        &self,
+        _prompt: &Message,
+        response: &CompletionResponse<M::Response>,
+    ) -> HookAction {
+        println!(
+            "[{}] received response: {:?}",
+            self.session_id, response.choice
+        );
+        HookAction::cont()
+    }
+}
+```
+
+## Attaching a hook to a request
+
+Hooks are attached per-request using `.with_hook()` on the `PromptRequest` returned by `.prompt()`:
+
+```rust
+let agent = openai::Client::from_env()
+    .agent(openai::GPT_4O)
+    .preamble("You are a comedian here to entertain the user using humour and jokes.")
+    .build();
+
+let response = agent
+    .prompt("Entertain me!")
+    .with_hook(LoggingHook { session_id: "demo-session" })
+    .await?;
+
+println!("\nFinal response:\n{response}");
+```
+
+`.with_hook()` overrides any default hook configured on the agent itself, giving you independent behaviour per request.
+
+## Full example
+
+```rust
+use anyhow::Result;
+use rig::agent::{HookAction, PromptHook};
+use rig::client::{CompletionClient, ProviderClient};
+use rig::completion::{CompletionModel, CompletionResponse, Message, Prompt};
+use rig::message::UserContent;
+use rig::providers::openai;
+
+#[derive(Clone)]
+struct LoggingHook<'a> {
+    session_id: &'a str,
+}
+
+impl<'a, M> PromptHook<M> for LoggingHook<'a>
+where
+    M: CompletionModel,
+{
+    async fn on_completion_call(&self, prompt: &Message, _history: &[Message]) -> HookAction {
+        if let Message::User { content } = prompt {
+            let prompt_text = content
+                .iter()
+                .filter_map(|content| match content {
+                    UserContent::Text(text) => Some(text.text.clone()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
+            if !prompt_text.is_empty() {
+                println!("[{}] sending prompt: {}", self.session_id, prompt_text);
+            }
+        }
+        HookAction::cont()
+    }
+
+    async fn on_completion_response(
+        &self,
+        _prompt: &Message,
+        response: &CompletionResponse<M::Response>,
+    ) -> HookAction {
+        println!(
+            "[{}] received response: {:?}",
+            self.session_id, response.choice
+        );
+        HookAction::cont()
+    }
+}
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    let agent = openai::Client::from_env()
+        .agent(openai::GPT_4O)
+        .preamble("You are a comedian here to entertain the user using humour and jokes.")
+        .build();
+
+    let response = agent
+        .prompt("Entertain me!")
+        .with_hook(LoggingHook {
+            session_id: "demo-session",
+        })
+        .await?;
+
+    println!("\nFinal response:\n{response}");
+    Ok(())
+}
+```
+
+<Warning>
+  Hooks run synchronously inside the agent loop. Avoid blocking I/O or expensive computations inside hook callbacks — use `tokio::task::spawn_blocking` if you need to call blocking APIs.
+</Warning>

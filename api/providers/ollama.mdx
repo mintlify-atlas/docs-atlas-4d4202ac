@@ -1,0 +1,193 @@
+---
+title: "Ollama Provider API Reference"
+description: "Complete API reference for the Ollama provider in Rig, covering local setup, no-key authentication, client construction, completion and embedding models."
+---
+
+The Ollama provider connects Rig to a locally-running [Ollama](https://ollama.com) server. No API key is required — Ollama runs entirely on your machine. The default base URL is `http://localhost:11434`.
+
+## Prerequisites
+
+Start an Ollama server and pull the models you want to use:
+
+```bash
+ollama serve
+ollama pull qwen2.5:14b
+ollama pull nomic-embed-text
+```
+
+## Client setup
+
+Ollama uses `Nothing` as its API key type because no credentials are needed.
+
+### Construction
+
+<Tabs>
+  <Tab title="Default (localhost:11434)">
+    ```rust
+    use rig::providers::ollama;
+    use rig::client::Nothing;
+
+    let client = ollama::Client::new(Nothing)
+        .expect("client build failed");
+    ```
+  </Tab>
+  <Tab title="Custom base URL">
+    ```rust
+    use rig::providers::ollama;
+    use rig::client::Nothing;
+
+    let client = ollama::Client::builder()
+        .api_key(Nothing)
+        .base_url("http://192.168.1.100:11434")
+        .build()
+        .expect("client build failed");
+    ```
+  </Tab>
+  <Tab title="From environment">
+    ```rust
+    use rig::providers::ollama;
+    use rig::client::ProviderClient;
+
+    // Reads OLLAMA_API_BASE_URL. Panics if absent.
+    let client = ollama::Client::from_env();
+    ```
+  </Tab>
+</Tabs>
+
+<Note>
+`Client::from_env()` reads `OLLAMA_API_BASE_URL`. There is no API key environment variable because Ollama does not require authentication.
+</Note>
+
+### Type alias
+
+```rust
+pub type Client<H = reqwest::Client>        = client::Client<OllamaExt, H>;
+pub type ClientBuilder<H = reqwest::Client> = client::ClientBuilder<OllamaBuilder, Nothing, H>;
+```
+
+**Default base URL:** `http://localhost:11434`
+
+---
+
+## Completion models
+
+Model names are passed as arbitrary strings matching the names shown in `ollama list`. There are no compile-time constants because the available models depend on what you have pulled locally.
+
+```rust
+use rig::providers::ollama;
+use rig::client::Nothing;
+use rig::client::CompletionClient;
+
+let client = ollama::Client::new(Nothing).unwrap();
+let model  = client.completion_model("qwen2.5:14b");
+```
+
+### Agent builder
+
+```rust
+use rig::providers::ollama;
+use rig::client::{Nothing, CompletionClient};
+
+let agent = ollama::Client::new(Nothing).unwrap()
+    .agent("llama3.2")
+    .preamble("You are a comedian here to entertain the user using humour and jokes.")
+    .build();
+```
+
+### Extractor
+
+```rust
+use rig::providers::ollama;
+use rig::client::Nothing;
+use serde::{Deserialize, Serialize};
+use schemars::JsonSchema;
+
+#[derive(Deserialize, Serialize, JsonSchema)]
+struct Output { answer: String }
+
+let extractor = ollama::Client::new(Nothing).unwrap()
+    .extractor::<Output>("llama3.2")
+    .build();
+```
+
+---
+
+## Embedding models
+
+Because Ollama model names and embedding dimensions vary by what you've pulled, you must supply the dimensionality explicitly when creating an embedding model.
+
+```rust
+use rig::providers::ollama;
+use rig::client::{Nothing, EmbeddingClient};
+
+let client = ollama::Client::new(Nothing).unwrap();
+
+// nomic-embed-text produces 768-dimensional vectors
+let model = client.embedding_model(ollama::NOMIC_EMBED_TEXT, 768);
+
+// all-minilm produces 384-dimensional vectors
+let model = client.embedding_model(ollama::ALL_MINILM, 384);
+
+// Any pulled model — supply the correct dimensionality
+let model = client.embedding_model("mxbai-embed-large", 1024);
+```
+
+<ParamField body="model" type="&str" required>
+  The Ollama model name exactly as it appears in `ollama list`.
+</ParamField>
+
+<ParamField body="ndims" type="usize" required>
+  Number of dimensions the model produces. Must match the actual model output.
+</ParamField>
+
+**Batch limit:** `MAX_DOCUMENTS = 1024`
+
+---
+
+## Embedding model constants
+
+These constants are provided for two common models. For everything else, supply the model name as a string literal.
+
+| Constant | API string | Dimensions |
+|---|---|---|
+| `ALL_MINILM` | `"all-minilm"` | 384 |
+| `NOMIC_EMBED_TEXT` | `"nomic-embed-text"` | 768 |
+
+---
+
+## Full example
+
+```rust
+use rig::providers::ollama;
+use rig::client::Nothing;
+use rig::client::CompletionClient;
+use rig::completion::Prompt;
+
+#[tokio::main]
+async fn main() -> anyhow::Result<()> {
+    let client = ollama::Client::new(Nothing)?;
+
+    let agent = client
+        .agent("qwen2.5:14b")
+        .preamble("You are a helpful assistant.")
+        .build();
+
+    let response = agent.prompt("What is the capital of France?").await?;
+    println!("{response}");
+
+    Ok(())
+}
+```
+
+---
+
+## Capabilities
+
+| Capability | Supported |
+|---|---|
+| Completion / chat | Yes |
+| Streaming | Yes |
+| Embeddings | Yes |
+| Transcription | No |
+| Image generation | No |
+| Audio generation | No |

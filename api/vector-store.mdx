@@ -1,0 +1,332 @@
+---
+title: "Vector Store API Reference"
+description: "Reference for VectorStoreIndex, VectorSearchRequest, SearchFilter, InMemoryVectorStore, and VectorStoreError in the Rig Rust library."
+---
+
+Vector stores power retrieval-augmented generation (RAG) in Rig. Any type that implements `VectorStoreIndex` can be attached to an `AgentBuilder` via `.dynamic_context()` or `.dynamic_tools()`, and Rig will automatically query it at prompt time to fetch relevant context.
+
+Rig ships with `InMemoryVectorStore` for development and testing. Production backends (MongoDB, LanceDB, etc.) are available as companion crates that implement the same traits.
+
+```rust
+use rig::{
+    embeddings::EmbeddingsBuilder,
+    providers::openai,
+    vector_store::in_memory_store::InMemoryVectorStore,
+};
+
+let openai = openai::Client::from_env();
+let model = openai.embedding_model(openai::TEXT_EMBEDDING_ADA_002);
+
+let embeddings = EmbeddingsBuilder::new(model.clone())
+    .documents(vec!["Document one".to_string(), "Document two".to_string()])?
+    .build()
+    .await?;
+
+let mut store = InMemoryVectorStore::default();
+store.add_documents(embeddings);
+
+let index = store.index(model);
+```
+
+---
+
+## VectorStoreIndex trait
+
+```rust
+pub trait VectorStoreIndex: WasmCompatSend + WasmCompatSync {
+    type Filter: SearchFilter + WasmCompatSend + WasmCompatSync;
+
+    fn top_n<T: for<'a> Deserialize<'a> + WasmCompatSend>(
+        &self,
+        req: VectorSearchRequest<Self::Filter>,
+    ) -> impl Future<Output = Result<Vec<(f64, String, T)>, VectorStoreError>>
+    + WasmCompatSend;
+
+    fn top_n_ids(
+        &self,
+        req: VectorSearchRequest<Self::Filter>,
+    ) -> impl Future<Output = Result<Vec<(f64, String)>, VectorStoreError>>
+    + WasmCompatSend;
+}
+```
+
+The core trait for queryable vector stores.
+
+<ParamField path="type Filter" type="associated type">
+  The backend-specific filter expression type. Must implement `SearchFilter`. Use `Filter<serde_json::Value>` as a generic default when your backend supports it.
+</ParamField>
+
+<ParamField path="top_n(req)" type="async fn -> Result<Vec<(f64, String, T)>, VectorStoreError>">
+  Returns the top `req.samples()` most similar documents as `(similarity_score, document_id, document)` tuples. `T` must be `Deserialize` — the store deserializes stored documents into this type. Results are not guaranteed to be sorted.
+</ParamField>
+
+<ParamField path="top_n_ids(req)" type="async fn -> Result<Vec<(f64, String)>, VectorStoreError>">
+  Like `top_n` but returns only `(score, id)` pairs without fetching document bodies. Use this when you only need the IDs to drive a follow-up lookup.
+</ParamField>
+
+<Note>
+Every `VectorStoreIndex` automatically implements `Tool` with the name `"search_vector_store"`, so you can attach an index as a tool on an agent directly.
+</Note>
+
+---
+
+## VectorSearchRequest
+
+```rust
+#[derive(Clone, Serialize, Deserialize, Debug)]
+pub struct VectorSearchRequest<F = Filter<serde_json::Value>> {
+    query: String,         // required
+    samples: u64,          // required
+    threshold: Option<f64>,
+    additional_params: Option<serde_json::Value>,
+    filter: Option<F>,
+}
+```
+
+Query parameters for a vector similarity search. Always constructed via the builder.
+
+### Builder
+
+```rust
+let req = VectorSearchRequest::builder()
+    .query("What is Rust?")
+    .samples(5)
+    .threshold(0.75)
+    .filter(Filter::eq("category", serde_json::json!("programming")))
+    .build()?;
+```
+
+<ParamField path=".query(query: impl Into<String>)" type="Builder → Self" required>
+  The text to embed and use as the search vector. Required.
+</ParamField>
+
+<ParamField path=".samples(samples: u64)" type="Builder → Self" required>
+  Maximum number of results to return. Required.
+</ParamField>
+
+<ParamField path=".threshold(threshold: f64)" type="Builder → Self">
+  Minimum cosine similarity score. Results below this threshold may be omitted. Optional.
+</ParamField>
+
+<ParamField path=".additional_params(params: serde_json::Value)" type="Builder → Result<Self, VectorStoreError>">
+  Backend-specific JSON parameters. Must be a JSON object. Optional.
+</ParamField>
+
+<ParamField path=".filter(filter: F)" type="Builder → Self">
+  A filter expression limiting which documents are considered. Optional. See `SearchFilter` below.
+</ParamField>
+
+<ParamField path=".build()" type="Result<VectorSearchRequest<F>, VectorStoreError>">
+  Validates and constructs the request. Returns `Err(BuilderError)` if `query` or `samples` are missing, or if `additional_params` is not a JSON object.
+</ParamField>
+
+### Accessor methods
+
+<ResponseField name="query()" type="&str">
+  The query text.
+</ResponseField>
+
+<ResponseField name="samples()" type="u64">
+  The result count limit.
+</ResponseField>
+
+<ResponseField name="threshold()" type="Option<f64>">
+  The optional similarity threshold.
+</ResponseField>
+
+<ResponseField name="filter()" type="&Option<F>">
+  The optional filter expression.
+</ResponseField>
+
+---
+
+## SearchFilter trait
+
+```rust
+pub trait SearchFilter {
+    type Value;
+
+    fn eq(key: impl AsRef<str>, value: Self::Value) -> Self;
+    fn gt(key: impl AsRef<str>, value: Self::Value) -> Self;
+    fn lt(key: impl AsRef<str>, value: Self::Value) -> Self;
+    fn and(self, rhs: Self) -> Self;
+    fn or(self, rhs: Self) -> Self;
+}
+```
+
+Backend-agnostic filter interface using [tagless final](https://nrinaudo.github.io/articles/tagless_final.html) encoding. Build filter expressions using these methods directly; type inference resolves the concrete `Filter` type.
+
+```rust
+use rig::vector_store::request::{Filter, SearchFilter};
+
+// Equality filter
+let f = Filter::eq("genre", serde_json::json!("sci-fi"));
+
+// Compound filter
+let f = Filter::eq("genre", serde_json::json!("sci-fi"))
+    .and(Filter::gt("year", serde_json::json!(2000)));
+```
+
+---
+
+## Filter enum
+
+```rust
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Filter<V: Debug + Clone> {
+    Eq(String, V),
+    Gt(String, V),
+    Lt(String, V),
+    And(Box<Self>, Box<Self>),
+    Or(Box<Self>, Box<Self>),
+}
+```
+
+The canonical serializable filter representation. Implements `SearchFilter`, so the constructors above build `Filter` values directly.
+
+`Filter<serde_json::Value>` additionally implements `.satisfies(value: &serde_json::Value) -> bool` for in-memory evaluation.
+
+`Filter::interpret::<F>()` converts a `Filter<V>` into any other `SearchFilter` implementation with the same value type, enabling backend-specific translation.
+
+---
+
+## InMemoryVectorStore
+
+```rust
+#[derive(Clone, Default)]
+pub struct InMemoryVectorStore<D: Serialize> {
+    // internal HashMap<String, (D, OneOrMany<Embedding>)>
+}
+```
+
+An in-memory vector store backed by a `HashMap`. Documents are indexed by string ID. Suitable for development, testing, and small-scale production use.
+
+### Construction
+
+```rust
+// Empty store (fill with add_documents)
+let mut store = InMemoryVectorStore::<String>::default();
+
+// From pre-computed embeddings (auto-generated IDs: doc0, doc1, ...)
+let store = InMemoryVectorStore::from_documents(embeddings);
+
+// From embeddings with explicit IDs
+let store = InMemoryVectorStore::from_documents_with_ids(id_doc_embedding_triples);
+
+// From embeddings with a custom ID function
+let store = InMemoryVectorStore::from_documents_with_id_f(embeddings, |doc| doc.id.clone());
+
+// Builder (supports LSH index strategy)
+let store = InMemoryVectorStore::<String>::builder()
+    .index_strategy(IndexStrategy::LSH { num_tables: 5, num_hyperplanes: 10 })
+    .documents(embeddings)
+    .build();
+```
+
+### Adding documents
+
+<ParamField path="add_documents(documents)" type="fn">
+  Appends documents to the store. IDs are auto-generated as `doc{n}` continuing from the current store size.
+</ParamField>
+
+<ParamField path="add_documents_with_ids(documents)" type="fn">
+  Appends documents with explicit IDs. Accepts `(impl ToString, D, OneOrMany<Embedding>)` triples.
+</ParamField>
+
+<ParamField path="add_documents_with_id_f(documents, f)" type="fn">
+  Appends documents using `f: fn(&D) -> String` to derive each ID.
+</ParamField>
+
+### Reading
+
+<ParamField path="get_document::<T>(id: &str)" type="fn -> Result<Option<T>, VectorStoreError>">
+  Retrieves and deserializes a stored document by ID. Returns `None` if the ID does not exist.
+</ParamField>
+
+<ParamField path="len()" type="fn -> usize">
+  Number of stored documents.
+</ParamField>
+
+<ParamField path="is_empty()" type="fn -> bool">
+  Returns `true` when the store contains no documents.
+</ParamField>
+
+### Creating an index
+
+```rust
+pub fn index<M: EmbeddingModel>(self, model: M) -> InMemoryVectorIndex<M, D>
+```
+
+Consumes the store and pairs it with an embedding model to create a queryable `InMemoryVectorIndex`. The model is used to embed the `query` string in `top_n` and `top_n_ids` requests.
+
+### IndexStrategy
+
+```rust
+pub enum IndexStrategy {
+    BruteForce,
+    LSH { num_tables: usize, num_hyperplanes: usize },
+}
+```
+
+| Variant | Behavior |
+|---|---|
+| `BruteForce` (default) | Exact cosine similarity against all documents. Always correct; O(n) per query. |
+| `LSH` | Locality-sensitive hashing for approximate nearest-neighbor search. Faster for large stores; may miss some results. |
+
+---
+
+## VectorStoreError
+
+```rust
+pub enum VectorStoreError {
+    EmbeddingError(#[from] EmbeddingError),
+    JsonError(#[from] serde_json::Error),
+    DatastoreError(#[from] Box<dyn std::error::Error + Send + Sync + 'static>),
+    FilterError(#[from] FilterError),
+    MissingIdError(String),
+    ReqwestError(#[from] reqwest::Error),
+    ExternalAPIError(StatusCode, String),
+    BuilderError(String),
+}
+```
+
+<ResponseField name="EmbeddingError" type="EmbeddingError">
+  Failed to embed the query string when executing `top_n` or `top_n_ids`.
+</ResponseField>
+
+<ResponseField name="JsonError" type="serde_json::Error">
+  Failed to serialize or deserialize a document.
+</ResponseField>
+
+<ResponseField name="DatastoreError" type="Box<dyn Error>">
+  An error from the underlying storage backend (for external stores).
+</ResponseField>
+
+<ResponseField name="FilterError" type="FilterError">
+  A filter expression could not be compiled or applied.
+
+  <Expandable title="FilterError variants">
+    - `Expected { expected, got }` — type mismatch in filter value
+    - `TypeError(String)` — value cannot be compiled to backend's filter type
+    - `MissingField(String)` — required filter field is absent
+    - `Must(String, String)` — constraint violation message
+    - `Serialization(String)` — filter serialization failed
+  </Expandable>
+</ResponseField>
+
+<ResponseField name="MissingIdError" type="String">
+  A document was found in the vector similarity results but could not be looked up by ID.
+</ResponseField>
+
+<ResponseField name="ReqwestError" type="reqwest::Error">
+  HTTP network error from a remote vector store backend.
+</ResponseField>
+
+<ResponseField name="ExternalAPIError" type="(StatusCode, String)">
+  A remote vector store API returned a non-success HTTP status code. Contains the status code and response body.
+</ResponseField>
+
+<ResponseField name="BuilderError" type="String">
+  `VectorSearchRequest::builder().build()` was called with missing required fields or invalid parameters.
+</ResponseField>

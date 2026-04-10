@@ -1,0 +1,252 @@
+---
+title: "Tool Calling: Extend LLM Agents with Custom Functions"
+description: "Learn how to define custom tools with the Tool trait and attach them to Rig agents so models can call Rust functions during inference."
+keywords: ["tool", "function calling", "agent", "tool calling", "rig tool", "toolset", "llm tools"]
+---
+
+Tools give language models the ability to call Rust functions during inference. When a model decides to use a tool, Rig deserialises the arguments, invokes your function, and feeds the result back to the model — all transparently, inside the agent's prompt loop. You define what the tool does; Rig handles the wiring.
+
+## The `Tool` trait
+
+Every tool in Rig implements the `Tool` trait:
+
+```rust
+pub trait Tool: Sized + WasmCompatSend + WasmCompatSync {
+    /// Unique name exposed to the model.
+    const NAME: &'static str;
+
+    /// Error type returned by the tool.
+    type Error: std::error::Error + WasmCompatSend + WasmCompatSync + 'static;
+    /// Argument type — must be deserializable from JSON.
+    type Args: for<'a> Deserialize<'a> + WasmCompatSend + WasmCompatSync;
+    /// Return type — must be serializable to JSON.
+    type Output: Serialize;
+
+    /// Returns the tool's JSON schema definition.
+    fn definition(
+        &self,
+        prompt: String,
+    ) -> impl Future<Output = ToolDefinition> + WasmCompatSend + WasmCompatSync;
+
+    /// Executes the tool with the given arguments.
+    fn call(
+        &self,
+        args: Self::Args,
+    ) -> impl Future<Output = Result<Self::Output, Self::Error>> + WasmCompatSend;
+}
+```
+
+The three associated types form the tool's contract:
+
+| Type | Constraint | Purpose |
+|---|---|---|
+| `Error` | `std::error::Error` | Failure type returned by `call` |
+| `Args` | `Deserialize` | Struct the model's JSON arguments are decoded into |
+| `Output` | `Serialize` | Value returned to the model as a tool result |
+
+## Implementing a tool
+
+Here is a minimal arithmetic tool from the `agent_with_tools.rs` example. The `Args` struct mirrors the JSON schema you describe in `definition`:
+
+```rust
+use rig::completion::ToolDefinition;
+use rig::tool::Tool;
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+
+#[derive(Deserialize)]
+struct OperationArgs {
+    x: i32,
+    y: i32,
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("math error")]
+struct MathError;
+
+#[derive(Deserialize, Serialize)]
+struct Add;
+
+impl Tool for Add {
+    const NAME: &'static str = "add";
+    type Error = MathError;
+    type Args = OperationArgs;
+    type Output = i32;
+
+    async fn definition(&self, _prompt: String) -> ToolDefinition {
+        ToolDefinition {
+            name: "add".to_string(),
+            description: "Add x and y together".to_string(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "x": { "type": "number", "description": "The first number to add" },
+                    "y": { "type": "number", "description": "The second number to add" }
+                },
+                "required": ["x", "y"]
+            }),
+        }
+    }
+
+    async fn call(&self, args: Self::Args) -> Result<Self::Output, Self::Error> {
+        Ok(args.x + args.y)
+    }
+}
+```
+
+<Note>
+The `parameters` field in `ToolDefinition` is a JSON Schema object. The keys must match the field names of your `Args` struct exactly, because Rig deserialises the model's JSON into `Args` directly.
+</Note>
+
+## Attaching tools to an agent
+
+Pass tool instances to the agent builder. The builder accepts individual tools or a `Vec<Box<dyn ToolDyn>>` for dynamic lists.
+
+```rust
+use rig::client::{CompletionClient, ProviderClient};
+use rig::completion::Prompt;
+use rig::providers::openai;
+use rig::tool::ToolDyn;
+
+fn boxed_tools() -> Vec<Box<dyn ToolDyn>> {
+    vec![Box::new(Add), Box::new(Subtract)]
+}
+
+#[tokio::main]
+async fn main() -> Result<(), anyhow::Error> {
+    let agent = openai::Client::from_env()
+        .agent(openai::GPT_4O)
+        .preamble(
+            "You are a calculator. You must use the provided tools before answering.",
+        )
+        .tools(boxed_tools())
+        .max_tokens(1024)
+        .build();
+
+    let response = agent.prompt("Calculate 2 - 5.").await?;
+    println!("{response}");
+    Ok(())
+}
+```
+
+The model will call `subtract` with `{ "x": 2, "y": 5 }`, receive `-3`, and incorporate that into its final response.
+
+## `ToolDefinition` in detail
+
+`ToolDefinition` is the value your `definition` method returns. The model uses it to decide when and how to call your tool.
+
+```rust
+pub struct ToolDefinition {
+    pub name: String,
+    pub description: String,
+    pub parameters: serde_json::Value,  // must be a valid JSON Schema object
+}
+```
+
+Write a clear `description` — it is the primary signal the model uses to choose which tool to invoke. Be explicit about what the tool does, when to use it, and what its inputs represent.
+
+## Working with `ToolSet`
+
+`ToolSet` is a named collection of tools. Use it when you want to build a set of tools independently and then hand it to an agent or pipeline.
+
+```rust
+use rig::tool::ToolSet;
+
+let mut toolset = ToolSet::default();
+toolset.add_tool(Add);
+toolset.add_tool(Subtract);
+
+// Or use the builder:
+let toolset = ToolSet::builder()
+    .static_tool(Add)
+    .static_tool(Subtract)
+    .build();
+```
+
+You can also call tools directly on a `ToolSet` — useful for testing:
+
+```rust
+let result = toolset
+    .call("add", r#"{"x": 3, "y": 7}"#.to_string())
+    .await?;
+
+assert_eq!(result, "10");
+```
+
+## Dynamic tools (RAG tools)
+
+For agents with many possible tools, use `ToolEmbedding` to make tools retrievable from a vector store. The agent embeds the incoming prompt and selects only the most relevant tools for each request.
+
+```rust
+use rig::tool::ToolEmbedding;
+
+impl ToolEmbedding for Add {
+    type InitError = std::convert::Infallible;
+    type Context = ();
+    type State = ();
+
+    fn embedding_docs(&self) -> Vec<String> {
+        vec!["Add two numbers together".to_string()]
+    }
+
+    fn context(&self) -> Self::Context {}
+
+    fn init(_state: Self::State, _context: Self::Context) -> Result<Self, Self::InitError> {
+        Ok(Add)
+    }
+}
+```
+
+Then attach the toolset to the agent with `.dynamic_tools()`:
+
+```rust
+let agent = openai.agent(openai::GPT_4O)
+    .dynamic_tools(2, tool_index, toolset)
+    .build();
+```
+
+## Tool errors
+
+Two error types are relevant when working with tools:
+
+```rust
+// Returned when a single tool's call method fails
+pub enum ToolError {
+    ToolCallError(Box<dyn Error + Send + Sync>),
+    JsonError(serde_json::Error),
+}
+
+// Returned by ToolSet operations
+pub enum ToolSetError {
+    ToolCallError(ToolError),
+    ToolNotFoundError(String),
+    JsonError(serde_json::Error),
+    Interrupted,
+}
+```
+
+When the model requests a tool that does not exist in the agent's toolset, `ToolSetError::ToolNotFoundError` is returned and propagates as a `PromptError::ToolError`.
+
+## MCP tools
+
+If you have tools exposed via the [Model Context Protocol](https://modelcontextprotocol.io), enable the `rmcp` feature and use `.rmcp_tool()` or `.rmcp_tools()` on the builder:
+
+```toml
+[dependencies]
+rig-core = { version = "*", features = ["rmcp"] }
+```
+
+```rust
+// agent_builder.rmcp_tools(mcp_tools, server_sink)
+```
+
+See the [MCP integration guide](/integrations/mcp) for a complete example.
+
+<CardGroup cols={2}>
+  <Card title="Agents" icon="robot" href="/concepts/agents">
+    How tools are registered on an agent and dispatched during a prompt.
+  </Card>
+  <Card title="Pipelines" icon="code-branch" href="/concepts/pipelines">
+    Using tools as discrete ops in a composable pipeline.
+  </Card>
+</CardGroup>

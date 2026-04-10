@@ -1,0 +1,121 @@
+{
+  "projectType": "sdk-library",
+  "projectName": "Rig",
+  "projectDescription": "A Rust library for building modular, scalable, and ergonomic LLM-powered applications with unified provider abstractions and agentic workflows.",
+  "theme": "luma",
+  "primaryColor": "#ffffff",
+  "lightColor": null,
+  "darkColor": "#ffffff",
+  "navigation": {
+    "tabs": [
+      {
+        "tab": "Documentation",
+        "groups": [
+          {
+            "group": "Get Started",
+            "pages": [
+              "introduction",
+              "quickstart",
+              "installation"
+            ]
+          },
+          {
+            "group": "Core Concepts",
+            "pages": [
+              "concepts/agents",
+              "concepts/completion-embeddings",
+              "concepts/tools",
+              "concepts/vector-stores",
+              "concepts/pipelines"
+            ]
+          },
+          {
+            "group": "Guides",
+            "pages": [
+              "guides/rag",
+              "guides/structured-extraction",
+              "guides/streaming",
+              "guides/loaders",
+              "guides/prompt-hooks",
+              "guides/telemetry"
+            ]
+          },
+          {
+            "group": "Integrations",
+            "pages": [
+              "integrations/providers",
+              "integrations/vector-stores",
+              "integrations/mcp"
+            ]
+          }
+        ]
+      },
+      {
+        "tab": "API Reference",
+        "groups": [
+          {
+            "group": "Core API",
+            "pages": [
+              "api/agent",
+              "api/completion",
+              "api/embeddings",
+              "api/tool",
+              "api/vector-store",
+              "api/extractor"
+            ]
+          },
+          {
+            "group": "Providers",
+            "pages": [
+              "api/providers/openai",
+              "api/providers/anthropic",
+              "api/providers/gemini",
+              "api/providers/cohere",
+              "api/providers/ollama",
+              "api/providers/other"
+            ]
+          }
+        ]
+      }
+    ]
+  },
+  "keyFeatures": [
+    "Unified LLM provider interface supporting 20+ model providers (OpenAI, Anthropic, Gemini, Cohere, Groq, Mistral, etc.)",
+    "Agentic workflows with multi-turn streaming, tool calling, and RAG support",
+    "10+ vector store integrations (MongoDB, LanceDB, Qdrant, SQLite, SurrealDB, etc.)",
+    "Structured data extraction with automatic JSON schema generation",
+    "Composable pipeline system for chaining LLM operations",
+    "Full OpenTelemetry GenAI semantic convention compatibility",
+    "WebAssembly (WASM) compatibility for the core library",
+    "Document loaders for PDF, EPUB, and file-based ingestion",
+    "Prompt hook system for observing and controlling agent execution lifecycle",
+    "MCP (Model Context Protocol) client support"
+  ],
+  "publicApiSurface": [
+    "rig::agent::Agent",
+    "rig::agent::AgentBuilder",
+    "rig::client::CompletionClient",
+    "rig::client::EmbeddingClient",
+    "rig::completion::CompletionModel (trait)",
+    "rig::completion::Prompt (trait)",
+    "rig::completion::Chat (trait)",
+    "rig::embeddings::EmbeddingModel (trait)",
+    "rig::embeddings::EmbeddingsBuilder",
+    "rig::tool::Tool (trait)",
+    "rig::vector_store::VectorStoreIndex (trait)",
+    "rig::vector_store::in_memory_store::InMemoryVectorStore",
+    "rig::extractor::Extractor",
+    "rig::pipeline",
+    "rig::loaders::FileLoader",
+    "rig::loaders::PdfFileLoader",
+    "rig::providers::openai::Client",
+    "rig::providers::anthropic::Client",
+    "rig::providers::gemini::Client",
+    "rig::providers::cohere::Client",
+    "rig::providers::ollama::Client",
+    "rig::streaming",
+    "rig::telemetry",
+    "rig_derive::Embed (derive macro)",
+    "rig_derive::rig_tool (proc macro)"
+  ]
+}

@@ -1,0 +1,265 @@
+---
+title: "Extractor API Reference"
+description: "Reference for the Extractor struct, ExtractorBuilder, and ExtractionResponse in Rig. Covers extract(), multi_extract(), and required derive macros for target types."
+---
+
+The `Extractor` provides a high-level interface for pulling structured data out of unstructured text using an LLM. You define a Rust struct, derive the necessary traits, and the extractor handles schema generation, tool-forcing, and deserialization automatically.
+
+Internally, `Extractor` is a specialized `Agent` with a `submit` tool whose schema matches your target type. The LLM is instructed to call `submit` with the extracted data; Rig intercepts the call and deserializes the arguments into your type.
+
+```rust
+use rig::providers::openai;
+
+let openai = openai::Client::from_env();
+
+#[derive(Debug, serde::Deserialize, serde::Serialize, schemars::JsonSchema)]
+struct Person {
+    name: Option<String>,
+    age: Option<u8>,
+    profession: Option<String>,
+}
+
+let extractor = openai
+    .extractor::<Person>("gpt-4o")
+    .build();
+
+let person = extractor
+    .extract("Alice is a 34-year-old software engineer.")
+    .await?;
+```
+
+---
+
+## Required derives on the target type
+
+The type parameter `T` in `Extractor<M, T>` must implement:
+
+| Trait | Purpose |
+|---|---|
+| `serde::Deserialize` | Rig deserializes the model's JSON tool arguments into `T` |
+| `serde::Serialize` | Required so `T` can be stored/forwarded; also needed by `ExtractorBuilder` |
+| `schemars::JsonSchema` | Rig generates the `submit` tool's parameter schema from `T`'s JSON Schema |
+| `WasmCompatSend + WasmCompatSync` | Cross-platform async compatibility |
+
+All four can be derived with standard derive macros:
+
+```rust
+#[derive(Debug, serde::Deserialize, serde::Serialize, schemars::JsonSchema)]
+struct MyData {
+    field_one: String,
+    field_two: Option<i32>,
+}
+```
+
+---
+
+## Extractor struct
+
+```rust
+pub struct Extractor<M, T>
+where
+    M: CompletionModel,
+    T: JsonSchema + for<'a> Deserialize<'a> + WasmCompatSend + WasmCompatSync,
+```
+
+Wraps an `Agent<M>` and a retry count.
+
+### extract
+
+```rust
+pub async fn extract(
+    &self,
+    text: impl Into<Message> + WasmCompatSend,
+) -> Result<T, ExtractionError>
+```
+
+Extracts structured data from `text`. On failure, retries up to `retries` times (configured via `ExtractorBuilder::retries`). Returns the first successful extraction.
+
+```rust
+let result: MyData = extractor.extract("Some text to parse").await?;
+```
+
+### extract_with_usage
+
+```rust
+pub async fn extract_with_usage(
+    &self,
+    text: impl Into<Message> + WasmCompatSend,
+) -> Result<ExtractionResponse<T>, ExtractionError>
+```
+
+Like `extract` but also returns accumulated token usage across all attempts including retries. Useful for cost tracking.
+
+### extract_with_chat_history
+
+```rust
+pub async fn extract_with_chat_history(
+    &self,
+    text: impl Into<Message> + WasmCompatSend,
+    chat_history: Vec<Message>,
+) -> Result<T, ExtractionError>
+```
+
+Extracts with additional conversation context. The `chat_history` is prepended to the request, allowing the extractor to consider prior turns when extracting data.
+
+### extract_with_chat_history_with_usage
+
+```rust
+pub async fn extract_with_chat_history_with_usage(
+    &self,
+    text: impl Into<Message> + WasmCompatSend,
+    chat_history: Vec<Message>,
+) -> Result<ExtractionResponse<T>, ExtractionError>
+```
+
+Combines chat history context with usage tracking. Returns `ExtractionResponse<T>` containing both the extracted data and cumulative token usage.
+
+---
+
+## ExtractionResponse
+
+```rust
+#[derive(Debug, Clone)]
+pub struct ExtractionResponse<T> {
+    pub data: T,
+    pub usage: Usage,
+}
+```
+
+Returned by `extract_with_usage` and `extract_with_chat_history_with_usage`.
+
+<ResponseField name="data" type="T">
+  The successfully extracted and deserialized value.
+</ResponseField>
+
+<ResponseField name="usage" type="Usage">
+  Accumulated token usage across all attempts. If the extractor retried twice before succeeding, `usage` reflects the combined input and output tokens from all three calls.
+</ResponseField>
+
+---
+
+## ExtractorBuilder
+
+```rust
+pub struct ExtractorBuilder<M, T>
+where
+    M: CompletionModel,
+    T: JsonSchema + for<'a> Deserialize<'a> + Serialize + WasmCompatSend + WasmCompatSync + 'static,
+```
+
+Constructs an `Extractor` using the builder pattern. Access via `client.extractor::<T>("model-name")` on any provider client.
+
+### Constructor
+
+```rust
+pub fn new(model: M) -> ExtractorBuilder<M, T>
+```
+
+Creates a new builder. The default preamble instructs the model to extract structured data and always call the `submit` tool. `ToolChoice::Required` is set automatically.
+
+### Configuration methods
+
+<ParamField path=".preamble(preamble: &str)" type="Self">
+  Appends additional instructions to the default extraction preamble. The appended text is visually separated with a `"ADDITIONAL INSTRUCTIONS"` header so it does not interfere with the base instructions.
+</ParamField>
+
+<ParamField path=".context(doc: &str)" type="Self">
+  Adds a static context document available during extraction. Useful for providing schema-level documentation or domain glossaries.
+</ParamField>
+
+<ParamField path=".max_tokens(max_tokens: u64)" type="Self">
+  Sets the maximum output token count. Required when using Anthropic models.
+</ParamField>
+
+<ParamField path=".retries(retries: u64)" type="Self">
+  Number of retry attempts if the model fails to call `submit` or the response cannot be deserialized. Defaults to `0` (no retries). Each retry is an independent completion request.
+</ParamField>
+
+<ParamField path=".tool_choice(choice: ToolChoice)" type="Self">
+  Overrides the default `ToolChoice::Required` policy. Only change this if you have a specific reason to permit text-only responses.
+</ParamField>
+
+<ParamField path=".additional_params(params: serde_json::Value)" type="Self">
+  Merges additional provider-specific parameters into each request.
+</ParamField>
+
+<ParamField path=".dynamic_context(sample: usize, index: impl VectorStoreIndexDyn)" type="Self">
+  Adds a RAG source. At extraction time, `sample` documents from `index` are retrieved and injected as context.
+</ParamField>
+
+<ParamField path=".build()" type="Extractor<M, T>">
+  Finalizes the builder and returns a ready-to-use `Extractor`.
+</ParamField>
+
+---
+
+## ExtractionError
+
+```rust
+#[derive(Debug, thiserror::Error)]
+pub enum ExtractionError {
+    #[error("No data extracted")]
+    NoData,
+
+    #[error("Failed to deserialize the extracted data: {0}")]
+    DeserializationError(#[from] serde_json::Error),
+
+    #[error("CompletionError: {0}")]
+    CompletionError(#[from] CompletionError),
+}
+```
+
+<ResponseField name="NoData" type="(unit)">
+  The model did not call the `submit` tool after all retry attempts. This can happen with weaker models or when the input text is ambiguous. Increase `retries` or use a more capable model.
+</ResponseField>
+
+<ResponseField name="DeserializationError" type="serde_json::Error">
+  The `submit` tool was called, but the JSON arguments could not be deserialized into `T`. This usually means the model produced a value that does not conform to the generated JSON Schema.
+</ResponseField>
+
+<ResponseField name="CompletionError" type="CompletionError">
+  The underlying completion request failed (network error, rate limit, etc.).
+</ResponseField>
+
+---
+
+## How extraction works
+
+1. `ExtractorBuilder` creates a hidden `SubmitTool<T>` whose JSON Schema is derived from `T` using `schemars::schema_for!(T)`.
+2. `ToolChoice::Required` forces the model to call a tool.
+3. The model calls `submit` with a JSON object matching `T`'s schema.
+4. Rig intercepts the tool call and deserializes `arguments` into `T` using `serde_json::from_value`.
+5. If multiple `submit` calls appear (some providers emit duplicates), the first is used.
+6. On failure, the cycle retries up to `retries` times.
+
+<Note>
+The `submit` tool is an implementation detail — it does not appear in the agent's external tool list. Do not try to call it manually.
+</Note>
+
+<Tip>
+Use `Option<T>` for fields that may be absent in the source text. This prevents extraction failures when the model cannot find a value for a required field.
+</Tip>
+
+```rust
+#[derive(Debug, serde::Deserialize, serde::Serialize, schemars::JsonSchema)]
+struct Invoice {
+    invoice_number: Option<String>,
+    total_amount: Option<f64>,
+    due_date: Option<String>,
+    line_items: Vec<LineItem>,
+}
+
+#[derive(Debug, serde::Deserialize, serde::Serialize, schemars::JsonSchema)]
+struct LineItem {
+    description: String,
+    quantity: u32,
+    unit_price: f64,
+}
+
+let extractor = openai
+    .extractor::<Invoice>("gpt-4o")
+    .retries(2)
+    .build();
+
+let invoice = extractor.extract(invoice_text).await?;
+```

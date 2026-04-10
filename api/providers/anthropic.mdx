@@ -1,0 +1,225 @@
+---
+title: "Anthropic Provider API Reference"
+description: "Complete API reference for the Anthropic provider in Rig, covering client setup, Claude model constants, prompt caching, streaming, and API versioning."
+---
+
+The Anthropic provider connects Rig to Claude models via the Anthropic Messages API. It supports text completion, streaming, tool calling, and prompt caching. Anthropic does not expose an embeddings API, so `type Embeddings = Nothing`.
+
+## Client setup
+
+### Environment variable
+
+<Note>
+Set `ANTHROPIC_API_KEY` before calling `Client::from_env()`. The API key is sent in the `x-api-key` header — not as a bearer token — so it uses a custom `AnthropicKey` auth type rather than `BearerAuth`.
+</Note>
+
+```bash
+export ANTHROPIC_API_KEY="sk-ant-..."
+```
+
+### Construction
+
+<Tabs>
+  <Tab title="From environment">
+    ```rust
+    use rig::providers::anthropic;
+    use rig::client::ProviderClient;
+
+    // Reads ANTHROPIC_API_KEY. Panics if absent.
+    let client = anthropic::Client::from_env();
+    ```
+  </Tab>
+  <Tab title="From API key">
+    ```rust
+    use rig::providers::anthropic;
+
+    let client = anthropic::Client::new("sk-ant-...")
+        .expect("client build failed");
+    ```
+  </Tab>
+  <Tab title="Builder pattern">
+    ```rust
+    use rig::providers::anthropic;
+    use rig::providers::anthropic::completion::ANTHROPIC_VERSION_LATEST;
+
+    let client = anthropic::Client::builder()
+        .api_key("sk-ant-...")
+        .anthropic_version(ANTHROPIC_VERSION_LATEST) // default
+        .build()
+        .expect("client build failed");
+    ```
+  </Tab>
+</Tabs>
+
+### Type aliases
+
+```rust
+pub type Client<H = reqwest::Client>        = client::Client<AnthropicExt, H>;
+pub type ClientBuilder<H = reqwest::Client> =
+    client::ClientBuilder<AnthropicBuilder, AnthropicKey, H>;
+```
+
+**Base URL:** `https://api.anthropic.com`
+
+---
+
+## Completion models
+
+```rust
+use rig::providers::anthropic;
+use rig::client::{ProviderClient, CompletionClient};
+
+let client = anthropic::Client::from_env();
+let model  = client.completion_model(anthropic::CLAUDE_4_SONNET);
+```
+
+### Agent builder
+
+```rust
+use rig::providers::anthropic;
+use rig::client::{ProviderClient, CompletionClient};
+
+let agent = anthropic::Client::from_env()
+    .agent(anthropic::CLAUDE_4_SONNET)
+    .preamble("You are a concise assistant.")
+    .temperature(0.5)
+    .max_tokens(4096)
+    .build();
+```
+
+---
+
+## Model constants
+
+| Constant | API string | Notes |
+|---|---|---|
+| `CLAUDE_4_OPUS` | `"claude-opus-4-0"` | Most capable Claude 4 model |
+| `CLAUDE_4_SONNET` | `"claude-sonnet-4-0"` | Balanced performance |
+| `CLAUDE_3_5_HAIKU` | `"claude-3-5-haiku-latest"` | Fast, cost-efficient |
+
+<Note>
+Model identifiers track Anthropic's versioning. Always use the constants from source rather than hardcoding strings to stay compatible with Rig updates.
+</Note>
+
+---
+
+## API versioning
+
+Anthropic's API requires an `anthropic-version` header with every request. Rig defaults to `ANTHROPIC_VERSION_LATEST` (`"2023-06-01"`).
+
+| Constant | Value |
+|---|---|
+| `ANTHROPIC_VERSION_LATEST` | `"2023-06-01"` |
+| `ANTHROPIC_VERSION_2023_06_01` | `"2023-06-01"` |
+| `ANTHROPIC_VERSION_2023_01_01` | `"2023-01-01"` |
+
+Override via the builder:
+
+```rust
+use rig::providers::anthropic;
+use rig::providers::anthropic::completion::ANTHROPIC_VERSION_2023_06_01;
+
+let client = anthropic::Client::builder()
+    .api_key("sk-ant-...")
+    .anthropic_version(ANTHROPIC_VERSION_2023_06_01)
+    .build()
+    .expect("client build failed");
+```
+
+---
+
+## Prompt caching
+
+Anthropic supports prompt caching to reduce latency and cost on repeated context. Enable it by adding the `anthropic-beta` header to your client:
+
+<Tabs>
+  <Tab title="5-minute cache (default)">
+    ```rust
+    use rig::providers::anthropic;
+
+    let client = anthropic::Client::builder()
+        .api_key("sk-ant-...")
+        .anthropic_beta("prompt-caching-2024-07-31")
+        .build()
+        .expect("client build failed");
+    ```
+  </Tab>
+  <Tab title="1-hour cache">
+    ```rust
+    use rig::providers::anthropic;
+
+    let client = anthropic::Client::builder()
+        .api_key("sk-ant-...")
+        .anthropic_betas(&[
+            "prompt-caching-2024-07-31",
+            "extended-cache-ttl-2025-04-11",
+        ])
+        .build()
+        .expect("client build failed");
+    ```
+  </Tab>
+</Tabs>
+
+<Warning>
+The 1-hour TTL cache (`CacheTtl::OneHour`) requires the `extended-cache-ttl-2025-04-11` beta header. Omitting it while requesting an hour TTL will result in a provider error.
+</Warning>
+
+The `CacheTtl` enum maps to Anthropic's cache control TTL strings:
+
+```rust
+pub enum CacheTtl {
+    FiveMinutes, // "5m" — default
+    OneHour,     // "1h" — requires extended-cache-ttl-2025-04-11 beta
+}
+```
+
+Usage fields returned by Anthropic reflect caching activity:
+
+```rust
+pub struct Usage {
+    pub input_tokens: u64,
+    pub cache_read_input_tokens: Option<u64>,
+    pub cache_creation_input_tokens: Option<u64>,
+    pub output_tokens: u64,
+}
+```
+
+---
+
+## Multiple beta headers
+
+Add multiple beta features in a single builder call:
+
+```rust
+use rig::providers::anthropic;
+
+let client = anthropic::Client::builder()
+    .api_key("sk-ant-...")
+    .anthropic_betas(&["prompt-caching-2024-07-31", "interleaved-thinking-2025-05-14"])
+    .build()
+    .expect("client build failed");
+```
+
+Or chain individual `.anthropic_beta()` calls:
+
+```rust
+let client = anthropic::Client::builder()
+    .api_key("sk-ant-...")
+    .anthropic_beta("prompt-caching-2024-07-31")
+    .anthropic_beta("interleaved-thinking-2025-05-14")
+    .build()
+    .expect("client build failed");
+```
+
+---
+
+## Capabilities
+
+| Capability | Supported |
+|---|---|
+| Completion / chat | Yes |
+| Streaming | Yes |
+| Embeddings | No |
+| Transcription | No |
+| Image generation | No |
+| Audio generation | No |

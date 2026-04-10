@@ -1,0 +1,167 @@
+---
+title: "Streaming LLM Responses in Real Time"
+description: "Learn how to stream token-by-token responses from any Rig agent using stream_chat, handle text deltas, tool calls, and final responses."
+---
+
+Streaming lets your application display model output as it is generated rather than waiting for the full response. Rig exposes streaming through the `StreamingChat` and `StreamingPrompt` traits. Agents implement both, so you can drop in `stream_chat` wherever you currently use `chat`.
+
+## How streaming works in Rig
+
+When you call `stream_chat` or `stream_prompt`, Rig opens a server-sent-events connection to the provider and returns a `StreamingPromptRequest`. Awaiting it gives you a `StreamingResult` — a pinned, boxed `Stream` of `MultiTurnStreamItem` values. Each item is either a chunk of streamed content or the final aggregated response once the stream closes.
+
+The stream yields `MultiTurnStreamItem` variants:
+
+- `Chunk(StreamedAssistantContent)` — a single streamed token, tool call, or reasoning delta.
+- `FinalResponse(FinalResponse)` — the fully assembled response, emitted once when the stream ends.
+
+`StreamedAssistantContent` itself has these variants:
+
+| Variant | When it appears |
+|---|---|
+| `Text(Text)` | Each text token as it arrives. |
+| `ToolCall { tool_call, internal_call_id }` | A complete tool call, assembled from deltas. |
+| `ToolCallDelta { id, internal_call_id, content }` | Individual tool call argument chunks. |
+| `Reasoning(Reasoning)` | A complete reasoning block (thinking models). |
+| `ReasoningDelta { id, reasoning }` | Incremental reasoning text. |
+| `Final(R)` | The provider's raw final response object. |
+
+## Using `stream_chat` with conversation history
+
+`stream_chat` accepts a prompt and a slice of prior messages. This is the preferred entry point for multi-turn conversations because you control the history explicitly.
+
+```rust
+use futures::StreamExt;
+use rig::agent::{MultiTurnStreamItem, StreamingResult};
+use rig::client::{CompletionClient, ProviderClient};
+use rig::message::Message;
+use rig::providers::openai;
+use rig::streaming::StreamingChat;
+
+let agent = openai::Client::from_env()
+    .agent(openai::GPT_4)
+    .preamble("You are a comedian here to entertain the user using humour and jokes.")
+    .build();
+
+let history: Vec<Message> = vec![
+    Message::user("Tell me a joke!"),
+    Message::assistant("Why did the chicken cross the road?\n\nTo get to the other side!"),
+];
+
+let mut stream = agent.stream_chat("Entertain me!", &history).await;
+```
+
+## Consuming the stream
+
+Iterate with `stream.next().await` inside a `while let` loop. Match on `MultiTurnStreamItem` to separate ongoing chunks from the final response:
+
+```rust
+async fn collect_final_response<R>(stream: &mut StreamingResult<R>) -> anyhow::Result<String> {
+    let mut final_response = None;
+
+    while let Some(item) = stream.next().await {
+        if let MultiTurnStreamItem::FinalResponse(response) = item? {
+            final_response = Some(response.response().to_owned());
+        }
+    }
+
+    final_response.ok_or_else(|| anyhow::anyhow!("stream finished without a final response"))
+}
+```
+
+If you only need the final text this is the simplest approach. To display text as it arrives, match on `MultiTurnStreamItem::Chunk(StreamedAssistantContent::Text(text))` and print each delta.
+
+## Full example
+
+```rust
+use anyhow::{Result, anyhow};
+use futures::StreamExt;
+use rig::agent::{MultiTurnStreamItem, StreamingResult};
+use rig::client::{CompletionClient, ProviderClient};
+use rig::message::Message;
+use rig::providers::openai;
+use rig::streaming::StreamingChat;
+
+const PREAMBLE: &str = "You are a comedian here to entertain the user using humour and jokes.";
+const PROMPT: &str = "Entertain me!";
+
+async fn collect_stream_final_response<R>(stream: &mut StreamingResult<R>) -> Result<String> {
+    let mut final_response = None;
+
+    while let Some(item) = stream.next().await {
+        if let MultiTurnStreamItem::FinalResponse(response) = item? {
+            final_response = Some(response.response().to_owned());
+        }
+    }
+
+    final_response.ok_or_else(|| anyhow!("stream finished without a final response"))
+}
+
+fn sample_history() -> Vec<Message> {
+    vec![
+        Message::user("Tell me a joke!"),
+        Message::assistant("Why did the chicken cross the road?\n\nTo get to the other side!"),
+    ]
+}
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    let agent = openai::Client::from_env()
+        .agent(openai::GPT_4)
+        .preamble(PREAMBLE)
+        .build();
+
+    let history = sample_history();
+    let mut stream = agent.stream_chat(PROMPT, &history).await;
+    let response = collect_stream_final_response(&mut stream).await?;
+    println!("{response}");
+
+    Ok(())
+}
+```
+
+## Tool calls in streaming mode
+
+When the model emits a tool call during a stream, Rig accumulates the argument deltas internally and yields a single `StreamedAssistantContent::ToolCall` once the call is complete. You do not need to reassemble argument fragments yourself.
+
+```rust
+while let Some(item) = stream.next().await {
+    match item? {
+        MultiTurnStreamItem::Chunk(chunk) => match chunk {
+            StreamedAssistantContent::Text(text) => {
+                print!("{}", text.text);
+            }
+            StreamedAssistantContent::ToolCall { tool_call, .. } => {
+                // Tool call is fully assembled — arguments are ready to use
+                println!("\nTool: {} args: {}", tool_call.function.name, tool_call.function.arguments);
+            }
+            _ => {}
+        },
+        MultiTurnStreamItem::FinalResponse(fin) => {
+            println!("\nDone. History length: {}", fin.history().map(|h| h.len()).unwrap_or(0));
+        }
+    }
+}
+```
+
+<Note>
+  `ToolCallDelta` events are available if you need to track streaming tool argument assembly in real time (for example, to show a progress indicator). For most use cases you can ignore them and wait for the complete `ToolCall` event.
+</Note>
+
+## Cancelling and pausing a stream
+
+The underlying `StreamingCompletionResponse` supports cancellation and pause/resume:
+
+```rust
+// Cancel immediately — the stream terminates after the current item
+stream.cancel();
+
+// Pause delivery (the stream remains open but yields Poll::Pending)
+stream.pause();
+
+// Resume after pausing
+stream.resume();
+```
+
+<Warning>
+  `stream_chat` returns a `StreamingPromptRequest` that must be awaited to obtain the actual stream. Failing to await it means the connection to the provider is never opened.
+</Warning>

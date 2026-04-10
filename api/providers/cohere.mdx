@@ -1,0 +1,162 @@
+---
+title: "Cohere Provider API Reference"
+description: "Complete API reference for the Cohere provider in Rig, covering client setup, Command model constants, embedding models, and the input_type parameter."
+---
+
+The Cohere provider connects Rig to Cohere's Command family of models for text completion and to Cohere's `embed-*` models for embeddings. Cohere uses bearer token authentication.
+
+## Client setup
+
+### Environment variable
+
+```bash
+export COHERE_API_KEY="..."
+```
+
+### Construction
+
+<Tabs>
+  <Tab title="From environment">
+    ```rust
+    use rig::providers::cohere;
+    use rig::client::ProviderClient;
+
+    // Reads COHERE_API_KEY. Panics if absent.
+    let client = cohere::Client::from_env();
+    ```
+  </Tab>
+  <Tab title="From API key">
+    ```rust
+    use rig::providers::cohere;
+
+    let client = cohere::Client::new("your-api-key")
+        .expect("client build failed");
+    ```
+  </Tab>
+  <Tab title="Builder pattern">
+    ```rust
+    use rig::providers::cohere;
+
+    let client = cohere::Client::builder()
+        .api_key("your-api-key")
+        .build()
+        .expect("client build failed");
+    ```
+  </Tab>
+</Tabs>
+
+### Type alias
+
+```rust
+pub type Client<H = reqwest::Client>        = client::Client<CohereExt, H>;
+pub type ClientBuilder<H = reqwest::Client> =
+    client::ClientBuilder<CohereBuilder, BearerAuth, H>;
+```
+
+**Base URL:** `https://api.cohere.ai`
+
+---
+
+## Completion models
+
+```rust
+use rig::providers::cohere;
+use rig::client::{ProviderClient, CompletionClient};
+
+let client = cohere::Client::from_env();
+let model  = client.completion_model(cohere::COMMAND_R_PLUS);
+```
+
+### Agent builder
+
+```rust
+use rig::providers::cohere;
+use rig::client::{ProviderClient, CompletionClient};
+
+let agent = cohere::Client::from_env()
+    .agent(cohere::COMMAND_R)
+    .preamble("You are a helpful assistant.")
+    .temperature(0.3)
+    .build();
+```
+
+---
+
+## Embedding models
+
+Cohere's embedding API requires an `input_type` parameter that describes the intended use of the embeddings. Pass it as the second argument when creating an embedding model.
+
+```rust
+use rig::providers::cohere;
+use rig::client::{ProviderClient, EmbeddingClient};
+
+let client = cohere::Client::from_env();
+
+// search_document — for indexing passages
+let model = client.embedding_model(cohere::EMBED_ENGLISH_V3, "search_document");
+
+// search_query — for query vectors
+let model = client.embedding_model(cohere::EMBED_ENGLISH_V3, "search_query");
+
+// Explicit dimensionality override
+let model = client.embedding_model_with_ndims(
+    cohere::EMBED_MULTILINGUAL_V3,
+    "classification",
+    512,
+);
+```
+
+<ParamField body="model" type="&str" required>
+  Embedding model identifier.
+</ParamField>
+
+<ParamField body="input_type" type="&str" required>
+  Cohere's required context hint for the embedding. Common values: `"search_document"`, `"search_query"`, `"classification"`, `"clustering"`.
+</ParamField>
+
+<ParamField body="ndims" type="usize">
+  Explicit number of output dimensions. If omitted, the dimension is inferred from the model identifier.
+</ParamField>
+
+**Batch limit:** determined by the `EmbeddingModel` implementation (up to API limits).
+
+---
+
+## Model constants
+
+### Completion models
+
+| Constant | API string |
+|---|---|
+| `COMMAND_R_PLUS` | `"command-r-plus"` |
+| `COMMAND_R` | `"command-r"` |
+| `COMMAND` | `"command"` |
+| `COMMAND_NIGHTLY` | `"command-nightly"` |
+| `COMMAND_LIGHT` | `"command-light"` |
+| `COMMAND_LIGHT_NIGHTLY` | `"command-light-nightly"` |
+
+### Embedding models
+
+| Constant | API string | Default dimensions |
+|---|---|---|
+| `EMBED_ENGLISH_V3` | `"embed-english-v3.0"` | 1024 |
+| `EMBED_ENGLISH_LIGHT_V3` | `"embed-english-light-v3.0"` | 384 |
+| `EMBED_MULTILINGUAL_V3` | `"embed-multilingual-v3.0"` | 1024 |
+| `EMBED_MULTILINGUAL_LIGHT_V3` | `"embed-multilingual-light-v3.0"` | 384 |
+
+<Note>
+Dimensions are automatically inferred from the model identifier when using `client.embedding_model()`. Use `embedding_model_with_ndims()` to override the value.
+</Note>
+
+---
+
+## Capabilities
+
+| Capability | Supported |
+|---|---|
+| Completion / chat | Yes |
+| Streaming | Yes |
+| Embeddings | Yes |
+| Transcription | No |
+| Image generation | No |
+| Audio generation | No |

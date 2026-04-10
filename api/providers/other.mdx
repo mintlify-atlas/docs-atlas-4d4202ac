@@ -1,0 +1,567 @@
+---
+title: "Additional Provider API Reference"
+description: "API reference for Groq, Mistral, xAI, DeepSeek, Perplexity, Moonshot, Together AI, VoyageAI, Hyperbolic, OpenRouter, Azure OpenAI, and other Rig providers."
+---
+
+Rig ships providers for a wide range of inference services beyond the primary four. Each provider follows the same pattern: a `Client` type alias, a `ProviderClient` implementation for `from_env()`, and a set of model constants. All providers are available in `rig::providers`.
+
+<Note>
+For AWS Bedrock, FastEmbed, and Google Vertex AI, see the companion crates: `rig-bedrock`, `rig-fastembed`, and `rig-vertexai`.
+</Note>
+
+<AccordionGroup>
+
+<Accordion title="Groq">
+
+Fast LLM inference over an OpenAI-compatible API.
+
+**Environment variable:** `GROQ_API_KEY`
+
+**Base URL:** `https://api.groq.com/openai/v1`
+
+```rust
+use rig::providers::groq;
+use rig::client::{ProviderClient, CompletionClient};
+
+let client = groq::Client::from_env();
+let agent  = client
+    .agent(groq::LLAMA_3_1_8B_INSTANT)
+    .preamble("You are a helpful assistant.")
+    .build();
+```
+
+**Model constants**
+
+| Constant | API string |
+|---|---|
+| `LLAMA_3_1_8B_INSTANT` | `"llama-3.1-8b-instant"` |
+| `LLAMA_3_70B_8192` | `"llama3-70b-8192"` |
+| `LLAMA_3_8B_8192` | `"llama3-8b-8192"` |
+| `LLAMA_3_2_11B_VISION_PREVIEW` | `"llama-3.2-11b-vision-preview"` |
+| `LLAMA_3_2_90B_VISION_PREVIEW` | `"llama-3.2-90b-vision-preview"` |
+| `LLAMA_3_2_3B_PREVIEW` | `"llama-3.2-3b-preview"` |
+| `LLAMA_3_2_1B_PREVIEW` | `"llama-3.2-1b-preview"` |
+| `LLAMA_3_2_70B_VERSATILE` | `"llama-3.2-70b-versatile"` |
+| `LLAMA_3_2_70B_SPECDEC` | `"llama-3.2-70b-specdec"` |
+| `LLAMA_GUARD_3_8B` | `"llama-guard-3-8b"` |
+| `MIXTRAL_8X7B_32768` | `"mixtral-8x7b-32768"` |
+| `GEMMA2_9B_IT` | `"gemma2-9b-it"` |
+| `DEEPSEEK_R1_DISTILL_LLAMA_70B` | `"deepseek-r1-distill-llama-70b"` |
+
+**Capabilities:** Completion, Streaming, Transcription. No Embeddings.
+
+</Accordion>
+
+<Accordion title="Mistral">
+
+Mistral AI completion and embedding models.
+
+**Environment variable:** `MISTRAL_API_KEY`
+
+**Base URL:** `https://api.mistral.ai`
+
+```rust
+use rig::providers::mistral;
+use rig::client::{ProviderClient, CompletionClient, EmbeddingClient};
+
+let client = mistral::Client::from_env();
+
+// Completion
+let agent = client.agent(mistral::MISTRAL_LARGE).build();
+
+// Embedding
+let embed_model = client.embedding_model(mistral::MISTRAL_EMBED);
+```
+
+**Completion model constants**
+
+| Constant | API string |
+|---|---|
+| `MISTRAL_LARGE` | `"mistral-large-latest"` |
+| `MISTRAL_SMALL` | `"mistral-small-latest"` |
+| `CODESTRAL` | `"codestral-latest"` |
+| `PIXTRAL_LARGE` | `"pixtral-large-latest"` |
+| `MISTRAL_SABA` | `"mistral-saba-latest"` |
+| `MINISTRAL_3B` | `"ministral-3b-latest"` |
+| `MINISTRAL_8B` | `"ministral-8b-latest"` |
+| `PIXTRAL_SMALL` | `"pixtral-12b-2409"` |
+| `MISTRAL_NEMO` | `"open-mistral-nemo"` |
+| `CODESTRAL_MAMBA` | `"open-codestral-mamba"` |
+
+**Embedding model constants**
+
+| Constant | API string |
+|---|---|
+| `MISTRAL_EMBED` | `"mistral-embed"` |
+
+**Capabilities:** Completion, Streaming, Embeddings, Transcription.
+
+</Accordion>
+
+<Accordion title="xAI (Grok)">
+
+xAI's Grok models via the xAI Responses API.
+
+**Environment variable:** `XAI_API_KEY`
+
+**Base URL:** `https://api.x.ai`
+
+```rust
+use rig::providers::xai;
+use rig::client::{ProviderClient, CompletionClient};
+
+let client = xai::Client::from_env();
+let agent  = client.agent(xai::GROK_3).build();
+```
+
+**Model constants**
+
+| Constant | API string |
+|---|---|
+| `GROK_4` | `"grok-4-0709"` |
+| `GROK_3` | `"grok-3"` |
+| `GROK_3_FAST` | `"grok-3-fast"` |
+| `GROK_3_MINI` | `"grok-3-mini"` |
+| `GROK_3_MINI_FAST` | `"grok-3-mini-fast"` |
+| `GROK_2_1212` | `"grok-2-1212"` |
+| `GROK_2_VISION_1212` | `"grok-2-vision-1212"` |
+| `GROK_2_IMAGE_1212` | `"grok-2-image-1212"` |
+
+**Feature-gated extras**
+
+| Feature | Symbols |
+|---|---|
+| `audio` | `TTS_1`, `AudioGenerationModel` |
+| `image` | `GROK_IMAGINE_IMAGE`, `GROK_IMAGINE_IMAGE_PRO`, `ImageGenerationModel` |
+
+**Capabilities:** Completion, Streaming. No Embeddings.
+
+</Accordion>
+
+<Accordion title="DeepSeek">
+
+DeepSeek LLM API.
+
+**Environment variable:** `DEEPSEEK_API_KEY`
+
+**Base URL:** `https://api.deepseek.com`
+
+```rust
+use rig::providers::deepseek;
+use rig::client::{ProviderClient, CompletionClient};
+
+let client = deepseek::Client::from_env();
+let agent  = client.agent(deepseek::DEEPSEEK_CHAT).build();
+```
+
+DeepSeek's usage struct includes prompt cache fields:
+
+```rust
+pub struct Usage {
+    pub completion_tokens: u32,
+    pub prompt_tokens: u32,
+    pub prompt_cache_hit_tokens: u32,
+    pub prompt_cache_miss_tokens: u32,
+    pub total_tokens: u32,
+    pub completion_tokens_details: Option<CompletionTokensDetails>,
+    pub prompt_tokens_details: Option<PromptTokensDetails>,
+}
+```
+
+Consult the [DeepSeek API docs](https://platform.deepseek.com/docs) for the full list of available model identifiers. Pass them as string literals to `completion_model()`.
+
+**Capabilities:** Completion, Streaming. No Embeddings.
+
+</Accordion>
+
+<Accordion title="Perplexity">
+
+Perplexity AI online reasoning models.
+
+**Environment variable:** `PERPLEXITY_API_KEY`
+
+**Base URL:** `https://api.perplexity.ai`
+
+```rust
+use rig::providers::perplexity;
+use rig::client::{ProviderClient, CompletionClient};
+
+let client = perplexity::Client::from_env();
+let agent  = client.agent(perplexity::SONAR_PRO).build();
+```
+
+**Model constants**
+
+| Constant | API string |
+|---|---|
+| `SONAR_PRO` | `"sonar_pro"` |
+| `SONAR` | `"sonar"` |
+
+**Capabilities:** Completion, Streaming. No Embeddings.
+
+</Accordion>
+
+<Accordion title="Moonshot (Kimi)">
+
+Moonshot AI's Kimi models, hosted in China (`api.moonshot.cn`) or globally (`api.moonshot.ai`).
+
+**Environment variable:** `MOONSHOT_API_KEY`
+
+**Default base URL:** `https://api.moonshot.cn/v1`
+
+```rust
+use rig::providers::moonshot;
+use rig::client::{ProviderClient, CompletionClient};
+
+// Default (China)
+let client = moonshot::Client::from_env();
+
+// Global endpoint
+let client = moonshot::Client::builder()
+    .api_key("your-key")
+    .base_url("https://api.moonshot.ai/v1")
+    .build()
+    .expect("client build failed");
+
+let agent = client.agent(moonshot::KIMI_K2_5).build();
+```
+
+**Model constants**
+
+| Constant | API string | Notes |
+|---|---|---|
+| `KIMI_K2_5` | `"kimi-k2.5"` | Native multimodal, 256K context |
+| `KIMI_K2` | `"kimi-k2"` | MoE, 1T total / 32B active |
+| `MOONSHOT_CHAT` | `"moonshot-v1-128k"` | Legacy 128K context |
+
+**Capabilities:** Completion, Streaming. No Embeddings.
+
+</Accordion>
+
+<Accordion title="Together AI">
+
+Together AI hosts a large catalogue of open-source models.
+
+**Environment variable:** `TOGETHER_API_KEY`
+
+**Base URL:** `https://api.together.xyz`
+
+```rust
+use rig::providers::together;
+use rig::client::{ProviderClient, CompletionClient};
+
+let client = together::Client::from_env();
+let agent  = client.agent(together::LLAMA_3_70B_CHAT_HF).build();
+```
+
+A selection of available model constants (full list in source):
+
+| Constant | API string |
+|---|---|
+| `LLAMA_3_70B_CHAT_HF` | `"meta-llama/Llama-3-70b-chat-hf"` |
+| `GEMMA_2_9B_IT` | `"google/gemma-2-9b-it"` |
+| `GEMMA_2_27B_IT` | `"google/gemma-2-27b-it"` |
+| `DEEPSEEK_LLM_67B_CHAT` | `"deepseek-ai/deepseek-llm-67b-chat"` |
+| `DBRX_INSTRUCT` | `"databricks/dbrx-instruct"` |
+| `MIXTRAL_8X7B_INSTRUCT_V0_1` | `"mistralai/Mixtral-8x7B-Instruct-v0.1"` |
+
+**Capabilities:** Completion, Streaming, Embeddings.
+
+</Accordion>
+
+<Accordion title="VoyageAI">
+
+Voyage AI specializes in embedding models for search and RAG applications.
+
+**Environment variable:** `VOYAGE_API_KEY`
+
+**Base URL:** `https://api.voyageai.com/v1`
+
+```rust
+use rig::providers::voyageai;
+use rig::client::{ProviderClient, EmbeddingClient};
+
+let client = voyageai::Client::from_env();
+let model  = client.embedding_model(voyageai::VOYAGE_3_LARGE);
+```
+
+**Embedding model constants**
+
+| Constant | API string | Dimensions |
+|---|---|---|
+| `VOYAGE_3_LARGE` | `"voyage-3-large"` | 1024 |
+| `VOYAGE_3_5` | `"voyage-3.5"` | 1024 |
+| `VOYAGE_3_5_LITE` | `"voyage.3-5.lite"` | 1024 |
+| `VOYAGE_CODE_3` | `"voyage-code-3"` | 1024 |
+| `VOYAGE_CODE_2` | `"voyage-code-2"` | 1536 |
+| `VOYAGE_FINANCE_2` | `"voyage-finance-2"` | 1024 |
+| `VOYAGE_LAW_2` | `"voyage-law-2"` | 1024 |
+
+**Capabilities:** Embeddings only. No Completion.
+
+</Accordion>
+
+<Accordion title="HuggingFace Inference">
+
+Run models via HuggingFace's Inference API with optional sub-provider routing (Together, SambaNova, Fireworks, Hyperbolic, Nebius, Novita, or a custom URL).
+
+**Environment variable:** `HUGGINGFACE_API_KEY`
+
+**Base URL:** `https://api-inference.huggingface.co`
+
+```rust
+use rig::providers::huggingface;
+use rig::providers::huggingface::client::SubProvider;
+use rig::client::{ProviderClient, CompletionClient};
+
+// Default: HuggingFace Inference
+let client = huggingface::Client::from_env();
+let agent  = client.agent("meta-llama/Llama-3.1-8B-Instruct").build();
+```
+
+`SubProvider` determines which inference backend handles the request:
+
+```rust
+pub enum SubProvider {
+    HFInference,  // default
+    Together,
+    SambaNova,
+    Fireworks,
+    Hyperbolic,
+    Nebius,
+    Novita,
+    Custom(String),
+}
+```
+
+<Note>
+Fireworks models are automatically prefixed with `accounts/fireworks/models/` via `SubProvider::Fireworks.model_identifier()`.
+</Note>
+
+**Capabilities:** Completion, Streaming, Transcription, Image generation (HFInference only).
+
+</Accordion>
+
+<Accordion title="Hyperbolic">
+
+Hyperbolic provides GPU cloud inference for open-source models.
+
+**Environment variable:** `HYPERBOLIC_API_KEY`
+
+**Base URL:** `https://api.hyperbolic.xyz`
+
+```rust
+use rig::providers::hyperbolic;
+use rig::client::{ProviderClient, CompletionClient};
+
+let client = hyperbolic::Client::from_env();
+let agent  = client.agent(hyperbolic::LLAMA_3_1_8B).build();
+```
+
+**Model constants**
+
+| Constant | API string |
+|---|---|
+| `LLAMA_3_1_8B` | `"meta-llama/Meta-Llama-3.1-8B-Instruct"` |
+| `LLAMA_3_1_70B` | `"meta-llama/Meta-Llama-3.1-70B-Instruct"` |
+| `LLAMA_3_3_70B` | `"meta-llama/Llama-3.3-70B-Instruct"` |
+| `LLAMA_3_70B` | `"meta-llama/Meta-Llama-3-70B-Instruct"` |
+| `LLAMA_3_2_3B` | `"meta-llama/Llama-3.2-3B-Instruct"` |
+| `HERMES_3_70B` | `"NousResearch/Hermes-3-Llama-3.1-70b"` |
+| `DEEPSEEK_2_5` | `"deepseek-ai/DeepSeek-V2.5"` |
+| `DEEPSEEK_R1` | `"deepseek-ai/DeepSeek-R1"` |
+| `DEEPSEEK_R1_ZERO` | `"deepseek-ai/DeepSeek-R1-Zero"` |
+| `QWEN_2_5_72B` | `"Qwen/Qwen2.5-72B-Instruct"` |
+| `QWEN_2_5_CODER_32B` | `"Qwen/Qwen2.5-Coder-32B-Instruct"` |
+| `QWEN_QWQ_PREVIEW_32B` | `"Qwen/QwQ-32B-Preview"` |
+
+**Feature-gated extras:** `image` and `audio` feature flags enable image and audio generation models.
+
+**Capabilities:** Completion, Streaming. No Embeddings.
+
+</Accordion>
+
+<Accordion title="OpenRouter">
+
+OpenRouter is a unified gateway to hundreds of models from many providers.
+
+**Environment variable:** `OPENROUTER_API_KEY`
+
+**Base URL:** `https://openrouter.ai/api/v1`
+
+```rust
+use rig::providers::openrouter;
+use rig::client::{ProviderClient, CompletionClient};
+
+let client = openrouter::Client::from_env();
+let agent  = client.agent(openrouter::CLAUDE_3_7_SONNET).build();
+```
+
+A selection of available model constants:
+
+| Constant | API string |
+|---|---|
+| `CLAUDE_3_7_SONNET` | `"anthropic/claude-3.7-sonnet"` |
+| `QWEN_QWQ_32B` | `"qwen/qwq-32b"` |
+| `PERPLEXITY_SONAR_PRO` | `"perplexity/sonar-pro"` |
+| `GEMINI_FLASH_2_0` | `"google/gemini-2.0-flash-001"` |
+
+<Tip>
+OpenRouter supports thousands of models. Pass any valid OpenRouter model string directly to `completion_model()` or `agent()` for models not listed as constants. See the full catalogue at [openrouter.ai/models](https://openrouter.ai/models).
+</Tip>
+
+**Capabilities:** Completion, Streaming, Embeddings.
+
+</Accordion>
+
+<Accordion title="Azure OpenAI">
+
+Azure-hosted OpenAI models accessed via deployment URLs.
+
+**Environment variables:** `AZURE_API_KEY` (or `AZURE_TOKEN`), `AZURE_API_VERSION`, `AZURE_ENDPOINT`
+
+**Authentication:** `AzureOpenAIAuth` supports both an API key (`api-key` header) and a bearer token. `Client::from_env()` reads `AZURE_API_KEY` if set, then falls back to `AZURE_TOKEN`, and panics if neither is present.
+
+```rust
+use rig::providers::azure;
+use rig::providers::azure::AzureOpenAIAuth;
+use rig::client::CompletionClient;
+
+// API key authentication
+let client = azure::Client::builder()
+    .api_key(AzureOpenAIAuth::ApiKey("your-api-key".into()))
+    .azure_endpoint("https://my-resource.openai.azure.com".to_string())
+    .api_version("2024-10-21") // optional, defaults to 2024-10-21
+    .build()
+    .expect("client build failed");
+
+let agent = client.agent(azure::GPT_4O).build();
+```
+
+<Warning>
+You must call `.azure_endpoint()` before `.build()`. The builder will return an error if the endpoint is missing.
+</Warning>
+
+**Builder methods specific to Azure**
+
+| Method | Description |
+|---|---|
+| `.azure_endpoint(url: String)` | Required — your Azure resource endpoint |
+| `.api_version(version: &str)` | API version string, e.g. `"2024-10-21"` |
+
+**Authentication types**
+
+```rust
+pub enum AzureOpenAIAuth {
+    ApiKey(String),  // sent as `api-key` header
+    Token(String),   // sent as `Authorization: Bearer ...`
+}
+```
+
+Passing a `String` or `&str` directly coerces to `AzureOpenAIAuth::Token`.
+
+**Capabilities:** Completion, Streaming, Embeddings, Transcription, Audio generation.
+
+</Accordion>
+
+<Accordion title="Galadriel">
+
+Galadriel provides on-chain verifiable AI inference, with optional support for fine-tuned models via a secondary API key.
+
+**Environment variables:** `GALADRIEL_API_KEY`, optionally `GALADRIEL_FINE_TUNE_API_KEY`
+
+**Base URL:** `https://api.galadriel.com/v1/verified`
+
+```rust
+use rig::providers::galadriel;
+use rig::client::{ProviderClient, CompletionClient};
+
+// Standard model
+let client = galadriel::Client::from_env();
+let agent  = client.agent(galadriel::GPT_4O).build();
+
+// With fine-tuned model support
+let client = galadriel::Client::builder()
+    .api_key("your-api-key")
+    .fine_tune_api_key("your-fine-tune-key")
+    .build()
+    .expect("client build failed");
+```
+
+**Selected model constants**
+
+| Constant | API string |
+|---|---|
+| `GPT_4O` | `"gpt-4o"` |
+| `GPT_4_TURBO` | `"gpt-4-turbo"` |
+| `O1_MINI` | `"o1-mini"` |
+| `O1_PREVIEW` | `"o1-preview"` |
+
+**Capabilities:** Completion, Streaming. No Embeddings.
+
+</Accordion>
+
+<Accordion title="Mira">
+
+Mira Network is a decentralized AI inference network.
+
+**Environment variable:** `MIRA_API_KEY`
+
+**Base URL:** `https://api.mira.network`
+
+```rust
+use rig::providers::mira;
+use rig::client::{ProviderClient, CompletionClient};
+
+let client = mira::Client::from_env();
+// Pass any Mira-supported model name as a string
+let agent  = client.agent("openai/gpt-4o").build();
+```
+
+**Capabilities:** Completion, Streaming. No Embeddings.
+
+</Accordion>
+
+<Accordion title="Llamafile">
+
+[Llamafile](https://github.com/Mozilla-Ocho/llamafile) packages LLMs as single-file executables that expose an OpenAI-compatible API locally. No API key is needed.
+
+**Default base URL:** `http://localhost:8080`
+
+```rust
+use rig::providers::llamafile;
+use rig::client::CompletionClient;
+use rig::completion::Prompt;
+
+// Default localhost
+let client = llamafile::Client::from_url("http://localhost:8080");
+
+let agent = client
+    .agent(llamafile::LLAMA_CPP)
+    .preamble("You are a helpful assistant.")
+    .build();
+```
+
+**Model constant**
+
+| Constant | Value | Notes |
+|---|---|---|
+| `LLAMA_CPP` | `"LLaMA_CPP"` | Default model identifier reported by llamafile |
+
+**Capabilities:** Completion, Streaming, Embeddings.
+
+</Accordion>
+
+</AccordionGroup>
+
+---
+
+## Companion crates
+
+The following capabilities live in separate Cargo crates rather than `rig-core`:
+
+| Crate | Provider | Notes |
+|---|---|---|
+| `rig-bedrock` | AWS Bedrock | Supports Claude, Titan, Llama, and other Bedrock models |
+| `rig-fastembed` | FastEmbed (local) | CPU-based local embeddings via the `fastembed` library |
+| `rig-vertexai` | Google Vertex AI | Enterprise Gemini and partner models on GCP |

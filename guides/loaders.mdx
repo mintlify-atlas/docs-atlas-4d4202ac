@@ -1,0 +1,188 @@
+---
+title: "Load Documents: PDF, EPUB, and File Loaders"
+description: "Use Rig's FileLoader, PdfFileLoader, and EpubFileLoader to read files from disk and feed their contents directly into agent context."
+---
+
+Rig provides a family of loader types that read files from disk and convert them into strings you can pass as agent context. All loaders expose a chainable iterator-based API with a consistent shape: match files, read them, ignore errors, and iterate.
+
+## FileLoader — loading text files
+
+`FileLoader` reads plain text files matched by a glob pattern or enumerated from a directory. It is available without any extra features.
+
+### Loading files with a glob pattern
+
+```rust
+use rig::loaders::FileLoader;
+
+// Match all Rust source files under rig-core/examples/
+let contents: Vec<String> = FileLoader::with_glob("rig-core/examples/*.rs")?
+    .read()
+    .ignore_errors()
+    .into_iter()
+    .collect();
+```
+
+`FileLoader::with_glob` returns a loader over `Result<PathBuf, FileLoaderError>`. Calling `.read()` maps each path to `Result<String, FileLoaderError>`, and `.ignore_errors()` discards any paths that could not be read.
+
+### Retaining file paths alongside content
+
+Use `.read_with_path()` instead of `.read()` to get `(PathBuf, String)` pairs:
+
+```rust
+let files: Vec<(std::path::PathBuf, String)> = FileLoader::with_glob("rig-core/examples/*.rs")?
+    .read_with_path()
+    .ignore_errors()
+    .into_iter()
+    .collect();
+```
+
+### Loading all files in a directory
+
+```rust
+let contents = FileLoader::with_dir("src/")?
+    .read()
+    .ignore_errors()
+    .into_iter()
+    .collect::<Vec<_>>();
+```
+
+`with_dir` skips subdirectories — only direct children of the given path are included.
+
+## PdfFileLoader — loading PDFs
+
+`PdfFileLoader` works like `FileLoader` but parses PDF files. Enable the `pdf` feature in `Cargo.toml`:
+
+```toml
+[dependencies]
+rig-core = { version = "*", features = ["pdf"] }
+```
+
+```rust
+use rig::loaders::PdfFileLoader;
+
+let pages: Vec<(usize, String)> = PdfFileLoader::with_glob("docs/*.pdf")?
+    .read_with_path()
+    .ignore_errors()
+    .into_iter()
+    .collect();
+```
+
+`PdfFileLoader` splits each PDF into pages and yields one `(page_number, text)` pair per page.
+
+## EpubLoader — loading EPUBs
+
+`EpubFileLoader` splits EPUB files into chapters. Enable the `epub` feature:
+
+```toml
+[dependencies]
+rig-core = { version = "*", features = ["epub"] }
+```
+
+```rust
+use rig::loaders::EpubFileLoader;
+
+let chapters = EpubFileLoader::with_glob("books/*.epub")?
+    .read()
+    .ignore_errors()
+    .into_iter()
+    .collect::<Vec<_>>();
+```
+
+## Using loaders to feed context into agents
+
+The most common pattern is to `fold` the loaded content into an `AgentBuilder`, adding each file as a static context document.
+
+```rust
+use rig::agent::AgentBuilder;
+use rig::client::{CompletionClient, ProviderClient};
+use rig::completion::Prompt;
+use rig::loaders::FileLoader;
+use rig::providers::openai;
+
+const LOADERS_GLOB: &str = "rig-core/examples/*.rs";
+const PROMPT: &str = "Which example builds an agent from files loaded via \
+    FileLoader::with_glob(\"rig-core/examples/*.rs\")? Answer with just the file name.";
+
+#[tokio::main]
+async fn main() -> anyhow::Result<()> {
+    let client = openai::Client::from_env();
+    let model = client.completion_model(openai::GPT_4O);
+
+    let files = FileLoader::with_glob(LOADERS_GLOB)?
+        .read_with_path()
+        .ignore_errors()
+        .into_iter();
+
+    let agent = files
+        .fold(AgentBuilder::new(model), |builder, (path, content)| {
+            let context = format!("Rust example {path:?}:\n{content}");
+            builder.context(&context)
+        })
+        .build();
+
+    let response = agent.prompt(PROMPT).await?;
+    println!("{response}");
+
+    Ok(())
+}
+```
+
+## Full example
+
+```rust
+use anyhow::Result;
+use rig::agent::AgentBuilder;
+use rig::client::{CompletionClient, ProviderClient};
+use rig::completion::Prompt;
+use rig::loaders::FileLoader;
+use rig::providers::openai;
+
+const LOADERS_GLOB: &str = "rig-core/examples/*.rs";
+const LOADERS_PROMPT: &str = "Which example builds an agent from files loaded via \
+    FileLoader::with_glob(\"rig-core/examples/*.rs\")? Answer with just the file name.";
+
+fn load_example_contexts() -> Result<impl Iterator<Item = (std::path::PathBuf, String)>> {
+    Ok(FileLoader::with_glob(LOADERS_GLOB)?
+        .read_with_path()
+        .ignore_errors()
+        .into_iter())
+}
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    let client = openai::Client::from_env();
+    let model = client.completion_model(openai::GPT_4O);
+    let files = load_example_contexts()?;
+
+    let agent = files
+        .fold(AgentBuilder::new(model), |builder, (path, content)| {
+            let context = format!("Rust example {path:?}:\n{content}");
+            builder.context(&context)
+        })
+        .build();
+
+    let response = agent.prompt(LOADERS_PROMPT).await?;
+    println!("{response}");
+
+    Ok(())
+}
+```
+
+<CardGroup cols={2}>
+  <Card title="FileLoader" icon="file-lines">
+    Reads any text file matched by a glob or directory scan. Available by default — no extra features required.
+  </Card>
+  <Card title="PdfFileLoader" icon="file-pdf">
+    Splits PDF files into individual pages. Requires the `pdf` feature flag.
+  </Card>
+  <Card title="EpubFileLoader" icon="book-open">
+    Splits EPUB files into chapters. Requires the `epub` feature flag.
+  </Card>
+  <Card title="Agent context" icon="brain">
+    Use `AgentBuilder::context` to inject loaded text as static context that is prepended to every prompt.
+  </Card>
+</CardGroup>
+
+<Note>
+  Static context added via `.context()` is included in every request to the model. For large document sets this can become expensive. Consider using `dynamic_context` with a vector store to retrieve only the most relevant documents per query — see the [RAG guide](/guides/rag).
+</Note>

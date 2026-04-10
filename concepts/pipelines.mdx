@@ -1,0 +1,216 @@
+---
+title: "Pipelines: Build Composable LLM Operation Chains in Rig"
+description: "Learn how to compose LLM operations, vector lookups, and custom functions into type-safe pipelines using Rig's Op and TryOp traits."
+keywords: ["pipeline", "chain", "op", "tryop", "parallel", "lookup", "prompt", "composable", "rig pipeline"]
+---
+
+Pipelines let you compose sequences of operations — transformations, vector lookups, LLM prompts, and arbitrary async functions — into a single callable value. Each step in the pipeline is an *op* that takes a typed input and produces a typed output. The compiler verifies that adjacent ops connect correctly, so type mismatches become compile errors rather than runtime surprises.
+
+Rig's pipeline API is inspired by orchestration systems like Airflow and Dagster, but implemented with idiomatic Rust generics and async/await. Pipelines can model simple linear chains or branching DAGs with parallel execution.
+
+## The `Op` trait
+
+Every pipeline step implements `Op`:
+
+```rust
+pub trait Op: WasmCompatSend + WasmCompatSync {
+    type Input: WasmCompatSend + WasmCompatSync;
+    type Output: WasmCompatSend + WasmCompatSync;
+
+    fn call(&self, input: Self::Input) -> impl Future<Output = Self::Output> + WasmCompatSend;
+}
+```
+
+Combinators defined on `Op` let you chain steps fluently:
+
+| Method | Description |
+|---|---|
+| `.map(f)` | Apply a synchronous function to the output |
+| `.then(f)` | Apply an async function to the output |
+| `.chain(op)` | Append any `Op` whose input matches the current output |
+| `.lookup(index, n)` | Retrieve the top `n` documents from a vector index |
+| `.prompt(agent)` | Send the current output as a prompt to an agent |
+| `.batch_call(n, inputs)` | Run the pipeline over a batch of inputs with `n`-way concurrency |
+
+## Building a basic pipeline
+
+Start with `pipeline::new()` and chain operations together:
+
+```rust
+use rig::pipeline::{self, Op};
+
+let pipeline = pipeline::new()
+    .map(|(x, y): (i32, i32)| x + y)
+    .map(|z| format!("Result: {z}!"));
+
+let result = pipeline.call((1, 2)).await;
+assert_eq!(result, "Result: 3!");
+```
+
+The pipeline above is a linear DAG:
+
+```text
+(1, 2) ──► add ──► format ──► "Result: 3!"
+```
+
+## The `TryOp` trait
+
+`TryOp` is the fallible variant of `Op`. Operations that can fail implement `TryOp`, which carries an associated `Error` type and exposes fallible combinators like `.map_ok()`, `.and_then()`, and `.or_else()`:
+
+```rust
+// TryOp combinators mirror Iterator's Result combinators
+let pipeline = pipeline::new()
+    .lookup::<_, _, String>(index, 1)  // returns TryOp
+    .map_ok(|docs| format!("Top doc: {}", docs[0].2));
+```
+
+Call a `TryOp` pipeline with `.try_call()` to get a `Result`:
+
+```rust
+let result: Result<String, ChainError> = pipeline.try_call("my query").await;
+```
+
+## Parallel execution
+
+The `parallel!` macro runs multiple ops concurrently on the same input and returns their results as a tuple:
+
+```rust
+use rig::{parallel, pipeline::{self, Op, passthrough}, providers::openai};
+use rig::pipeline::agent_ops::lookup;
+
+let pipeline = pipeline::new()
+    .chain(parallel!(
+        passthrough::<&str>(),          // pass the query through unchanged
+        lookup::<_, _, String>(index, 1), // simultaneously fetch context
+    ))
+    .map(|(prompt, maybe_docs)| match maybe_docs {
+        Ok(docs) => format!("Context:\n{}\n\n{prompt}", docs[0].2),
+        Err(_) => prompt.to_string(),
+    })
+    .prompt(agent);
+```
+
+The DAG for this pipeline looks like:
+
+```text
+        query
+          │
+    ┌─────┴──────┐
+    ▼            ▼
+passthrough   lookup
+    └─────┬──────┘
+          ▼
+        map
+          │
+          ▼
+        prompt
+```
+
+## RAG pipeline example
+
+The `chain.rs` example shows a complete retrieval-augmented pipeline:
+
+```rust
+use rig::prelude::*;
+use rig::providers::openai;
+use rig::{
+    embeddings::EmbeddingsBuilder,
+    parallel,
+    pipeline::{self, Op, agent_ops::lookup, passthrough},
+    vector_store::in_memory_store::InMemoryVectorStore,
+};
+
+#[tokio::main]
+async fn main() -> Result<(), anyhow::Error> {
+    let client = openai::Client::from_env();
+    let embedding_model = client.embedding_model(openai::TEXT_EMBEDDING_ADA_002);
+
+    // Build the vector store
+    let mut builder = EmbeddingsBuilder::new(embedding_model.clone());
+    for definition in sample_definitions() {
+        builder = builder.document(definition)?;
+    }
+    let vector_store = InMemoryVectorStore::from_documents(builder.build().await?);
+    let index = vector_store.index(embedding_model);
+
+    // Build the agent
+    let agent = client
+        .agent(openai::GPT_4)
+        .preamble("You are a dictionary assistant.")
+        .build();
+
+    // Compose the pipeline
+    let chain = pipeline::new()
+        .chain(parallel!(
+            passthrough::<&str>(),
+            lookup::<_, _, String>(index, 1),
+        ))
+        .map(|(prompt, maybe_docs)| match maybe_docs {
+            Ok(docs) => format!(
+                "Definitions:\n{}\n\n{}",
+                docs.into_iter().map(|(_, _, d)| d).collect::<Vec<_>>().join("\n"),
+                prompt,
+            ),
+            Err(err) => {
+                println!("Lookup failed: {err}. Prompting without context.");
+                prompt.to_string()
+            }
+        })
+        .prompt(agent);
+
+    let response = chain.call("What does \"glarb-glarb\" mean?").await?;
+    println!("{response}");
+    Ok(())
+}
+```
+
+## Custom ops
+
+Implement `Op` on any struct to create a reusable pipeline step:
+
+```rust
+use rig::pipeline::Op;
+
+struct Normalise;
+
+impl Op for Normalise {
+    type Input = String;
+    type Output = String;
+
+    async fn call(&self, input: Self::Input) -> Self::Output {
+        input.trim().to_lowercase()
+    }
+}
+
+let pipeline = pipeline::new()
+    .chain(Normalise)
+    .map(|s| format!("Cleaned: {s}"));
+```
+
+## Error handling
+
+`ChainError` is the default error type for `pipeline::new()`. It covers prompt failures and vector store lookup failures:
+
+```rust
+pub enum ChainError {
+    PromptError(Box<completion::PromptError>),
+    LookupError(vector_store::VectorStoreError),
+}
+```
+
+For custom error types, start the pipeline with `pipeline::with_error::<MyError>()` instead of `pipeline::new()`. Your error type must implement `From<PromptError>` and `From<VectorStoreError>` for the built-in ops to remain usable.
+
+## Pipelines vs agents
+
+<CardGroup cols={2}>
+  <Card title="Use an agent" icon="robot">
+    When you want automatic tool dispatch and multi-turn loops. The agent's prompt loop handles the full agentic workflow.
+  </Card>
+  <Card title="Use a pipeline" icon="code-branch">
+    When you need explicit control over each step — retrieval, transformation, routing — or want to combine multiple agents in a custom DAG.
+  </Card>
+</CardGroup>
+
+<Tip>
+Pipelines and agents complement each other. A pipeline's `.prompt(agent)` step calls an `Agent` that itself may invoke tools and run multiple turns internally.
+</Tip>
